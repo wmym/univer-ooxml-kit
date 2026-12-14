@@ -252,4 +252,6 @@ const { bytes: out, report } = await MiniPptx.patchPptx(originalBytes, snapshot)
 
 ## License
 
-MIT，见 [LICENSE](./LICENSE)。发布到 GitHub 前请确认仓库归属、仓库名与许可证选择；本仓库目前仅本地初始化，不包含远程配置。
+MIT，见 [LICENSE](./LICENSE)。
+
+仓库地址：<https://github.com/wmym/univer-ooxml-kit>
