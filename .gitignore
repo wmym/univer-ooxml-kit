@@ -1,0 +1,15 @@
+node_modules/
+.DS_Store
+*.log
+integration/dist/
+integration/output/
+samples/_noop.xlsx
+samples/back.html
+samples/book_patched.xlsx
+samples/book_sst_patched.xlsx
+samples/out.docx
+samples/patched_*.docx
+samples/pkg_*.docx
+samples/pkg_*.xlsx
+samples/pkg_*.pptx
+samples/real-back.html

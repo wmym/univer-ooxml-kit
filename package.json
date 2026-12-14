@@ -1,0 +1,25 @@
+{
+  "name": "ooxml-fidelity-kit",
+  "version": "1.2.0",
+  "description": "零依赖 OOXML 保真编辑内核：DOCX / XLSX / PPTX 读取、编辑与字节级保真回写，支持 Univer 与 DeerFlow 预览集成",
+  "license": "MIT",
+  "type": "commonjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:integration": "node integration/build.mjs",
+    "sync:engines": "node scripts/sync-engines.mjs",
+    "fixtures:pptx": "node samples/make-pptx-fixture.cjs",
+    "test": "node tests/test-import-real.mjs && node tests/test-patch.mjs && node tests/test-patch-complex.mjs && node tests/test-roundtrip.mjs && node tests/test-xlsx.mjs && node tests/test-xlsx-sst.mjs && node tests/test-xlsx-noop.mjs && node tests/test-pkg.mjs && node tests/test-pptx.mjs",
+    "test:browser": "node tests/test-demo-browser.mjs",
+    "test:integration": "node integration/build.mjs && node integration/test-browser.mjs"
+  },
+  "keywords": ["ooxml", "docx", "xlsx", "pptx", "fidelity", "univer", "deerflow"],
+  "devDependencies": {
+    "@univerjs/preset-docs-core": "^1.6.3",
+    "@univerjs/preset-sheets-core": "^1.6.3",
+    "@univerjs/presets": "^1.6.3",
+    "esbuild": "^0.25.12",
+    "jsdom": "^24.0.0",
+    "pptxgenjs": "^4.0.1"
+  }
+}

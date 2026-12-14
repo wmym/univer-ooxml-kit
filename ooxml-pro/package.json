@@ -1,0 +1,19 @@
+{
+  "name": "@ooxml/pro",
+  "version": "1.1.0",
+  "description": "docx / xlsx / pptx 保真回写引擎，按 Univer Pro 插件形态封装",
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./preset": "./src/preset.js",
+    "./docx": "./src/docx.js",
+    "./xlsx": "./src/xlsx.js",
+    "./pptx": "./src/pptx.js"
+  },
+  "files": ["src"],
+  "sideEffects": ["./src/engines/*.js", "./src/service.js"],
+  "keywords": ["ooxml", "docx", "xlsx", "pptx", "univer", "exchange"],
+  "license": "MIT"
+}
