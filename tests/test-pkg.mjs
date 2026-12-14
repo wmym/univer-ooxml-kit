@@ -9,10 +9,11 @@ const dom = new JSDOM('<!doctype html><html></html>', { url: 'http://localhost/'
 globalThis.DOMParser = dom.window.DOMParser;
 globalThis.XMLSerializer = dom.window.XMLSerializer;
 
-const { createOoxmlExchange, installOoxml, UniverOoxmlPreset, detectFormat, VERSION } = await import('../ooxml-pro/src/index.js');
+const { createOoxmlExchange, installOoxml, UniverOoxmlPreset, detectFormat, VERSION, mountOoxmlEmbed } = await import('../ooxml-pro/src/index.js');
 
 console.log('版本:', VERSION);
 console.log('预设插件:', UniverOoxmlPreset.plugins.map(p => p.pluginName));
+if (typeof mountOoxmlEmbed !== 'function') throw new Error('mountOoxmlEmbed export missing');
 
 const ex = createOoxmlExchange();
 

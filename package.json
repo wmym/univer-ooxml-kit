@@ -1,19 +1,23 @@
 {
   "name": "ooxml-fidelity-kit",
-  "version": "1.2.0",
-  "description": "零依赖 OOXML 保真编辑内核：DOCX / XLSX / PPTX 读取、编辑与字节级保真回写，支持 Univer 与 DeerFlow 预览集成",
+  "version": "1.3.0",
+  "description": "可嵌入任意自托管前端的 OOXML 基础编辑与保真回写层：基于 Univer 预览补齐 DOCX / XLSX / PPTX 基础编辑与字节级回写，可替代部分 Univer Pro 文件交换能力",
   "license": "MIT",
   "type": "commonjs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wmym/univer-ooxml-kit.git"
+  },
   "scripts": {
     "build": "node build.mjs",
-    "build:integration": "node integration/build.mjs",
+    "build:deerflow": "node examples/deerflow/build.mjs",
     "sync:engines": "node scripts/sync-engines.mjs",
     "fixtures:pptx": "node samples/make-pptx-fixture.cjs",
     "test": "node tests/test-import-real.mjs && node tests/test-patch.mjs && node tests/test-patch-complex.mjs && node tests/test-roundtrip.mjs && node tests/test-xlsx.mjs && node tests/test-xlsx-sst.mjs && node tests/test-xlsx-noop.mjs && node tests/test-pkg.mjs && node tests/test-pptx.mjs",
-    "test:browser": "node tests/test-demo-browser.mjs",
-    "test:integration": "node integration/build.mjs && node integration/test-browser.mjs"
+    "test:browser": "node tests/test-demo-browser.mjs && node examples/vanilla/test-browser.mjs",
+    "test:integration": "node examples/deerflow/build.mjs && node examples/deerflow/test-browser.mjs"
   },
-  "keywords": ["ooxml", "docx", "xlsx", "pptx", "fidelity", "univer", "deerflow"],
+  "keywords": ["ooxml", "docx", "xlsx", "pptx", "fidelity", "univer", "univer-pro", "self-hosted", "embeddable", "editor"],
   "devDependencies": {
     "@univerjs/preset-docs-core": "^1.6.3",
     "@univerjs/preset-sheets-core": "^1.6.3",

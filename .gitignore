@@ -1,8 +1,8 @@
 node_modules/
 .DS_Store
 *.log
-integration/dist/
-integration/output/
+examples/deerflow/dist/
+examples/deerflow/output/
 samples/_noop.xlsx
 samples/back.html
 samples/book_patched.xlsx
