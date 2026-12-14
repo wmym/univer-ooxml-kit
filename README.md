@@ -50,6 +50,7 @@
 .
 ├── demo.html                     单文件功能演示（拖拽 docx/xlsx/pptx，演示回写）
 ├── build.mjs                     把 engines 内联成 demo.html
+├── assets/                       演示 GIF（docx/xlsx/pptx + DeerFlow，960px / 10fps）
 ├── engines/                      零依赖浏览器引擎
 │   ├── core.js                   ZIP（手写 deflate-raw + CRC32）+ DOCX 导入/导出
 │   ├── patch.js                  DOCX 文本级差分回写
@@ -67,11 +68,17 @@
 │   │   ├── embed.html            mountOoxmlEmbed 挂载预览 + 编辑 + 保存回写
 │   │   └── test-browser.mjs      Playwright 验证
 │   └── deerflow/                 DeerFlow 集成示例（仅示例，不绑定 DeerFlow）
-│       ├── host.html / host.js   挂载 DeerFlow office-preview 契约 + Univer/MiniPptx 编辑
+│       ├── host.html / host.js   挂载 DeerFlow office-preview 契约 + Univer/嵌入网格/MiniPptx 编辑
 │       ├── build.mjs             esbuild 打包 Univer + 宿主
+│       ├── serve.mjs             本地运行宿主示例的静态服务（默认 8787）
+│       ├── make-files.mjs        生成编辑前后真实样例
+│       ├── files/                DOCX / XLSX / PPTX 编辑前后样例文件
+│       ├── README.md             步骤化集成指南与限制说明
 │       └── test-browser.mjs      Playwright 端到端测试
 ├── samples/                      测试样本（docx / xlsx / pptx）
-├── scripts/sync-engines.mjs      同步引擎副本
+├── scripts/
+│   ├── sync-engines.mjs          同步引擎副本
+│   └── record-demo-gifs.mjs      Playwright + ffmpeg 录制 assets/ GIF
 └── tests/                        单元测试与 demo 浏览器冒烟测试
 ```
 
@@ -87,6 +94,9 @@ npm run build        # 重新生成 demo.html
 npm test             # 运行全部单元测试（含 PPTX 与 LibreOffice PDF 校验）
 npm run test:browser # demo.html 冒烟 + examples/vanilla 最小嵌入示例浏览器测试
 npm run test:integration  # examples/deerflow 集成示例（DeerFlow office-preview + Univer）
+npm run fixtures:deerflow # 重新生成 examples/deerflow/files 编辑前后样例
+npm run serve:deerflow    # 手动运行 DeerFlow 示例宿主（需 DEERFLOW_DIR）
+npm run record:gifs       # 重新录制 assets/ 演示 GIF（需 Playwright + ffmpeg）
 ```
 
 本地静态服务打开 `demo.html` 可手动体验；打开 `examples/vanilla/embed.html` 或将其中的宿主代码复制到任意前端项目即可接入。
@@ -168,6 +178,16 @@ await viewer.open({ filename: 'report.docx', bytes });
 - 重复保存：`originalBytes` 始终保持本次打开时的基准文件；需要连续保存时请在成功后用返回的 `bytes` 重新 `open()` 或自行调用 service。
 
 最小可运行示例见 [`examples/vanilla/embed.html`](./examples/vanilla/embed.html)：它使用 `mountOoxmlEmbed`，挂载 DOCX / XLSX / PPTX 的本地预览与基础编辑，`save` 回调把补丁字节下载为 `_patched` 文件。
+
+**演示 GIF**（录制自 `examples/vanilla`，可用 `npm run record:gifs` 复现）：
+
+| DOCX：打开 → 编辑文字 → 保存回写 → 重开校验 | XLSX：单元格编辑回写 |
+|---|---|
+| ![DOCX demo](./assets/docx-open-edit-save-reopen.gif) | ![XLSX demo](./assets/xlsx-edit-cell-save.gif) |
+
+| PPTX：编辑标题与表格 → 回写 | DeerFlow 示例（详见下一节集成示例） |
+|---|---|
+| ![PPTX demo](./assets/pptx-edit-title-table-save.gif) | ![DeerFlow demo](./assets/deerflow-office-preview-edit-save.gif) |
 
 ### 2. 统一交换服务 API：`OoxmlExchangeService`
 
@@ -260,21 +280,31 @@ Node 下同样通过 `require('./engines/pptx.js')` 使用；依赖 `globalThis.
 
 本仓库的 `examples/deerflow/` 验证工程不修改 DeerFlow 源码：
 
-1. 通过 DeerFlow 官方 `artifactPreviews.mount(root, context)` 契约挂载 `office-preview` 扩展，用 `readFile()` 提供原文件字节，验证 DOCX/PPTX 预览渲染。
+1. 通过 DeerFlow 官方 `artifactPreviews.mount(root, context)` 契约挂载 `office-preview` 扩展，用 `readFile()` 提供原文件字节，验证 DOCX/XLSX/PPTX 预览渲染。
 2. DOCX：`MiniDocCore.Docx.import(bytes)` → HTML → Univer `convertClipboardHtmlToDocumentData()` → Univer Docs 编辑（`FDocument.getTextRange().setText()`）→ `fDocument.save()`。
 3. 适配回写：Univer 的 `body.dataStream` 包含表格单元格与尾部哨兵 LF，示例宿主会去掉表格块（表格 XML 原样保留）和尾部哨兵 LF，再交给 `MiniDocPatch.patchDocx` 按正文段落保真回写。
-4. PPTX：DeerFlow 预览展示幻灯片；由于 Univer 1.6.3 没有 presentation 编辑器（无 `@univerjs/presentation` 包），编辑层使用 `MiniPptx.renderPptxHtml(model,{editable:true})` 的 contenteditable 幻灯片视图，DOM 改动经 `applyDomEdits` → `buildSnapshot` → `patchPptx` 回写。
-5. 重新打开：引擎重读、DeerFlow 预览重新挂载、Univer 重新加载，并用 LibreOffice 导出 PDF 复核。
+4. XLSX：用 `mountOoxmlEmbed` 挂载嵌入网格编辑单元格（`F2` → `DeerFlow 编辑款`），`viewer.save()` 触发单元格级保真回写（仅重写变化的 sheet）。
+5. PPTX：DeerFlow 预览展示幻灯片；由于 Univer 1.6.3 没有 presentation 编辑器（无 `@univerjs/presentation` 包），编辑层使用 `MiniPptx.renderPptxHtml(model,{editable:true})` 的 contenteditable 幻灯片视图，DOM 改动经 `applyDomEdits` → `buildSnapshot` → `patchPptx` 回写。
+6. 重新打开：引擎重读、DeerFlow 预览重新挂载、Univer/嵌入网格重新加载，并用 LibreOffice 导出 PDF 复核。
 
-运行示例测试：
+完整的步骤化集成指南（前提、`artifactPreviews` 契约、接入片段、限制、已提交的前后样例文件）见 [`examples/deerflow/README.md`](./examples/deerflow/README.md)：
+
+![DeerFlow 集成演示：office-preview 预览 + 编辑 + 保存 + 重开校验](./assets/deerflow-office-preview-edit-save.gif)
+
+`examples/deerflow/files/` 提供了可直接用 Office / LibreOffice 打开的编辑前后真实样例：`word_before.docx` / `word_edited.docx`、`book_before.xlsx` / `book_edited.xlsx`、`pptx_before.pptx` / `pptx_edited.pptx`（由 `npm run fixtures:deerflow` 重新生成）。
+
+运行示例测试与手动宿主：
 
 ```bash
+npm install
+npm run fixtures:deerflow   # 重新生成 examples/deerflow/files
 npm run build:deerflow
+DEERFLOW_DIR=/path/to/deer-flow npm run serve:deerflow  # http://127.0.0.1:8787/
 DEERFLOW_DIR=/path/to/deer-flow npm run test:integration
 # 本环境默认参考路径为 ../univer-ooxml-kit-ref/deer-flow-main
 ```
 
-测试生成的 `examples/deerflow/output/word_patched.docx` 与 `pptx_patched.pptx` 可直接用 Office / LibreOffice 打开。真实接入 DeerFlow 时，由于当前预览契约没有写回接口，保存动作需要宿主扩展提供下载或文件写回能力，或在宿主侧通过本包 service / `mountOoxmlEmbed` 接上保存 API；本示例不擅自修改宿主契约。
+测试生成的 `examples/deerflow/output/word_patched.docx`、`xlsx_patched.xlsx` 与 `pptx_patched.pptx` 可直接用 Office / LibreOffice 打开。真实接入 DeerFlow 时，由于当前预览契约没有写回接口，保存动作需要宿主扩展提供下载或文件写回能力，或在宿主侧通过本包 service / `mountOoxmlEmbed` 接上保存 API；本示例不擅自修改宿主契约，`host.html` 工具栏用下载动作模拟宿主保存接口。
 
 ---
 
@@ -370,7 +400,8 @@ const { bytes: out, report } = await MiniPptx.patchPptx(originalBytes, snapshot)
 - **DOCX / XLSX**：原有回归脚本全绿（导入、复杂元素跳过、往返、共享字符串、空操作幂等、样式/公式）。
 - **demo.html**（`tests/test-demo-browser.mjs`）：Playwright Chromium 打开 PPTX、编辑标题、点击回写下载、重新解析校验。
 - **examples/vanilla 最小嵌入**（`examples/vanilla/test-browser.mjs`）：`mountOoxmlEmbed` 挂载 DOCX/XLSX/PPTX 预览并编辑，调用 `save()` 触发宿主 `save` 回调下载，输出文件重开校验（DOCX 保留 strong/em/color，XLSX 单元格改动生效，PPTX 保留标题样式），事件与保存 hook 均触发。
-- **examples/deerflow 示例**（`examples/deerflow/test-browser.mjs`）：挂载 DeerFlow 官方 `office-preview` 扩展验证 DOCX/PPTX 预览；Univer Docs 编辑 DOCX 两处并回写，保留 strong/em/color/标题标签；MiniPptx 编辑 PPTX 标题与表格单元格并回写，仅重写 slide1/slide3；重新挂载 DeerFlow 预览、Univer、引擎重读校验；LibreOffice PDF 校验。
+- **examples/deerflow 示例**（`examples/deerflow/test-browser.mjs`）：挂载 DeerFlow 官方 `office-preview` 扩展验证 DOCX/XLSX/PPTX 预览；Univer Docs 编辑 DOCX 两处并回写，保留 strong/em/color/标题标签；MiniPptx 编辑 PPTX 标题与表格单元格并回写，仅重写 slide1/slide3；嵌入网格编辑 XLSX `F2` 并回写，保留两个工作表；重新挂载 DeerFlow 预览、Univer/嵌入网格与引擎重读校验；LibreOffice PDF 校验三个回写文件。
+- **GIF 录制脚本**（`scripts/record-demo-gifs.mjs`）：用 Playwright 截图帧 + ffmpeg 调色板生成 960px / 10fps 的 4 张演示 GIF 到 `assets/`，并在录制过程中断言回写文件重开校验结果。
 
 ---
 
@@ -383,6 +414,7 @@ const { bytes: out, report } = await MiniPptx.patchPptx(originalBytes, snapshot)
 5. XLSX 行列增删不支持；XLSX 用 DOMParser 全量解析，超大数据量建议自行替换流式解析。
 6. 嵌入视图中的 DOCX 编辑以正文段落文本为主，不提供富文本工具栏；需要更完整的 Docs 编辑体验时可像 `examples/deerflow` 那样叠加 Univer Docs。
 7. 示例与验证中 Univer 使用 1.6.3；Univer 目前没有 presentation 编辑包，因此 PPTX 编辑层由本项目自带 `MiniPptx` 承担。
+8. DeerFlow 的 `artifactPreviews` 预览契约当前只读，不含保存/写回 API；集成示例中的写回由宿主下载动作模拟，接入真实宿主时需自行提供保存接口。
 
 ---
 

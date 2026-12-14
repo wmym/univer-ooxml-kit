@@ -13,6 +13,9 @@
     "build:deerflow": "node examples/deerflow/build.mjs",
     "sync:engines": "node scripts/sync-engines.mjs",
     "fixtures:pptx": "node samples/make-pptx-fixture.cjs",
+    "fixtures:deerflow": "node examples/deerflow/make-files.mjs",
+    "serve:deerflow": "node examples/deerflow/serve.mjs",
+    "record:gifs": "node scripts/record-demo-gifs.mjs",
     "test": "node tests/test-import-real.mjs && node tests/test-patch.mjs && node tests/test-patch-complex.mjs && node tests/test-roundtrip.mjs && node tests/test-xlsx.mjs && node tests/test-xlsx-sst.mjs && node tests/test-xlsx-noop.mjs && node tests/test-pkg.mjs && node tests/test-pptx.mjs",
     "test:browser": "node tests/test-demo-browser.mjs && node examples/vanilla/test-browser.mjs",
     "test:integration": "node examples/deerflow/build.mjs && node examples/deerflow/test-browser.mjs"

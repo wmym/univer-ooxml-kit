@@ -2,7 +2,8 @@
  * End-to-end browser verification:
  *   1. Mount DeerFlow's official office-preview extension through its
  *      `artifactPreviews` contract (read-only preview).
- *   2. Layer Univer Docs (DOCX) and the MiniPptx editable view (PPTX).
+ *   2. Layer Univer Docs (DOCX), the embed cell grid (XLSX), and the
+ *      MiniPptx editable view (PPTX).
  *   3. Edit -> save fidelity patch -> re-open in DeerFlow preview + engine.
  *
  * This is only an example host integration; the kit itself has no DeerFlow dependency.
@@ -55,6 +56,7 @@ const mimes = {
   '.json': 'application/json',
   '.png': 'image/png',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
@@ -235,17 +237,69 @@ try {
   assert(pptxPreviewAfter.includes('Quarterly Review 2026'), 'DeerFlow preview re-opened patched PPTX');
   console.log('✓ PPTX 重新打开：引擎重读 / 可编辑视图 / DeerFlow 预览均校验通过');
 
+  /* ================= XLSX: DeerFlow preview -> embed grid edit -> patch ================= */
+  const xlsxOriginalB64 = await page.evaluate(async () => {
+    const I = window.OoxmlIntegration;
+    const bytes = await I.loadBytes('/fixtures/book_real.xlsx');
+    return I.bytesToB64(bytes);
+  });
+
+  const xlsxMount = await mountDeerflow(xlsxOriginalB64, 'book_real.xlsx');
+  assert(xlsxMount.contract.extensions.includes('xlsx'), 'DeerFlow preview supports xlsx');
+  assert(xlsxMount.errors.length === 0, 'DeerFlow xlsx preview mounted without errors');
+  const xlsxPreviewText = await waitPreviewText((t) => t.includes('销售明细') || t.includes('笔记本') || t.includes('产品'));
+  assert(xlsxPreviewText.includes('笔记本') || xlsxPreviewText.includes('产品'), 'DeerFlow XLSX preview rendered sheet data');
+  console.log('✓ XLSX 打开：DeerFlow office-preview 渲染成功');
+
+  const xlsxOpen = await page.evaluate(async (b64) => {
+    const I = window.OoxmlIntegration;
+    const bytes = I.b64ToBytes(b64);
+    return await I.openXlsxEditable(bytes, document.getElementById('editor'), 'book_real.xlsx');
+  }, xlsxOriginalB64);
+  assert(xlsxOpen.format === 'xlsx' && xlsxOpen.sheets === 2, 'embed XLSX grid opened 2 sheets');
+
+  const xlsxEdited = await page.evaluate(async () => {
+    const I = window.OoxmlIntegration;
+    const cell = I.editXlsxCell(2, 6, 'DeerFlow 编辑款');
+    const patched = await I.patchXlsxFromEmbed();
+    return { cell, patched };
+  });
+  assert(xlsxEdited.patched.bytes, 'XLSX patch produced output bytes');
+  assert(xlsxEdited.patched.report.ok, 'XLSX patch report ok');
+  assert(xlsxEdited.patched.report.sheets.some((s) => s.name === '销售明细' && s.modified >= 1), 'XLSX patch modified 销售明细');
+  const xlsxOutPath = path.join(outputsDir, 'xlsx_patched.xlsx');
+  fs.writeFileSync(xlsxOutPath, Buffer.from(xlsxEdited.patched.bytes, 'base64'));
+  console.log('✓ XLSX 编辑+回写：单元格 F2 编辑，保真回写', xlsxEdited.patched.size, 'bytes');
+
+  const xlsxReread = await page.evaluate(async (b64) => {
+    const I = window.OoxmlIntegration;
+    const bytes = I.b64ToBytes(b64);
+    const reread = await I.rereadXlsx(b64, 'F2');
+    const preview = await I.mountDeerflowPreview(bytes, 'book_real_patched.xlsx', document.getElementById('preview'));
+    const open = await I.openXlsxEditable(bytes, document.getElementById('editor'), 'book_real_patched.xlsx');
+    const editorCell = document.querySelector('.ooxml-embed [data-xlsx-r="2"][data-xlsx-c="6"]')?.textContent;
+    return { reread, preview, open, editorCell };
+  }, xlsxEdited.patched.bytes);
+  assert(xlsxReread.reread.value === 'DeerFlow 编辑款', 'XLSX re-read edited cell');
+  assert(xlsxReread.reread.sheets.length === 2, 'XLSX re-read kept both sheets');
+  assert(xlsxReread.editorCell === 'DeerFlow 编辑款', 'reopened embed grid shows edited cell');
+  const xlsxPreviewAfter = await waitPreviewText((t) => t.includes('DeerFlow 编辑款'));
+  assert(xlsxPreviewAfter.includes('DeerFlow 编辑款'), 'DeerFlow preview re-opened patched XLSX');
+  console.log('✓ XLSX 重新打开：引擎重读 / 嵌入网格 / DeerFlow 预览均校验通过');
+
   /* ================= LibreOffice 打开校验（可选） ================= */
   if (fs.existsSync('/usr/bin/soffice') && fs.existsSync('/usr/bin/pdftotext')) {
     const loDir = fs.mkdtempSync(path.join(outputsDir, 'lo-'));
-    for (const f of ['word_patched.docx', 'pptx_patched.pptx']) {
+    for (const f of ['word_patched.docx', 'xlsx_patched.xlsx', 'pptx_patched.pptx']) {
       execFileSync('/usr/bin/soffice', ['--headless', '--convert-to', 'pdf', '--outdir', loDir, path.join(outputsDir, f)], { stdio: 'pipe', timeout: 120000 });
-      const pdf = path.join(loDir, f.replace(/\.(docx|pptx)$/, '.pdf'));
+      const pdf = path.join(loDir, f.replace(/\.(docx|xlsx|pptx)$/, '.pdf'));
       assert(fs.existsSync(pdf), 'LibreOffice produced PDF for ' + f);
       const txt = execFileSync('/usr/bin/pdftotext', [pdf, '-'], { encoding: 'utf8' });
       if (f.endsWith('.pptx')) {
         assert(txt.includes('Quarterly Review 2026'), 'LibreOffice PPTX PDF contains edited title');
         assert(txt.includes('Very High'), 'LibreOffice PPTX PDF contains edited table cell');
+      } else if (f.endsWith('.xlsx')) {
+        assert(txt.includes('DeerFlow 编辑款'), 'LibreOffice XLSX PDF contains edited cell');
       } else {
         assert(txt.includes('Univer'), 'LibreOffice DOCX PDF contains edited content');
       }
