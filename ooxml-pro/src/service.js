@@ -60,6 +60,7 @@ export class OoxmlExchangeService {
             name: s.name,
             dimension: s.dimension,
             cells: [...s.cells.entries()].map(([ref, c]) => ({ ref, ...c })),
+            merges: s.merges || [],
           })),
           styles: wb.styles,
         },

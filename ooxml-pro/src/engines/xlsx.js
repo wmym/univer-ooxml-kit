@@ -8,8 +8,10 @@
  * 保真关键：
  *   1. 字符串一律写 inlineStr，绝不碰 sharedStrings.xml（索引是全表共享的，改错一个全表串位）
  *   2. 样式只改 s 属性指向的索引，styles.xml 里原有条目一个不删
- *   3. 合并单元格 / 条件格式 / 数据验证 / 图表 / 图片锚点 / 透视表全在 sheetData 之外，天然免疫
+ *   3. 合并单元格按 snapshot.merges 更新；条件格式 / 数据验证 / 图表 / 图片锚点 / 透视表
+ *      在 sheetData 之外，天然免疫
  *   4. 写公式就删缓存值 + 置 fullCalcOnLoad，让 Excel 一打开就重算
+ *   5. 支持工作表新增/重命名/删除、合并单元格更新、基础样式与数字格式追加
  *
  * 不支持：行列插入删除。xlsx 没有「行」这个实体，插一行等于后面所有 row 的 r 全 +1
  *        外加所有公式引用重写，成本极高且极易错。检测到就拒绝，让上层降级。
@@ -129,6 +131,7 @@
       const dim = el1(doc, 'dimension');
       sh.dimension = dim ? dim.getAttribute('ref') : null;
       sh.rows = els(sheetData, 'row').length;
+      sh.merges = els(doc, 'mergeCell').map((m) => m.getAttribute('ref')).filter(Boolean);
     }
 
     return { sheets, sharedStrings, styles, _files: files };
@@ -182,7 +185,7 @@
    * 已有等价条目就复用，没有就 append —— 原有条目一律不动。
    */
   function createStyleBook(stylesDoc) {
-    if (!stylesDoc) return { resolve: () => 0, added: 0, doc: null };
+    if (!stylesDoc) return { resolve: () => 0, added: 0, numFmtsAdded: 0, doc: null };
 
     const ensured = {};
     const ensureContainer = (name, afterNames) => {
@@ -252,6 +255,31 @@
     const alignMapH = { 1: 'left', 2: 'center', 3: 'right', 4: 'justify' };
     const alignMapV = { 1: 'top', 2: 'center', 3: 'bottom' };
 
+    let numFmtsAdded = 0;
+
+    function resolveNumFmtId(nf, baseNumFmtId) {
+      if (nf == null) return String(baseNumFmtId || '0');
+      if (typeof nf === 'number' || /^\d+$/.test(String(nf).trim())) return String(parseInt(nf, 10)) || '0';
+      const code = String(nf);
+      const numFmtsEl = ensureContainer('numFmts');
+      for (const item of kids(numFmtsEl)) {
+        if (item.getAttribute('formatCode') === code) return item.getAttribute('numFmtId');
+      }
+      let maxId = 163;
+      for (const item of kids(numFmtsEl)) {
+        const n = parseInt(item.getAttribute('numFmtId') || '0', 10);
+        if (Number.isFinite(n) && n > maxId) maxId = n;
+      }
+      const id = String(maxId + 1);
+      const nfEl = mk(stylesDoc, 'numFmt');
+      nfEl.setAttribute('numFmtId', id);
+      nfEl.setAttribute('formatCode', code);
+      numFmtsEl.appendChild(nfEl);
+      sync(numFmtsEl);
+      numFmtsAdded++;
+      return id;
+    }
+
     function resolve(style, baseXfIndex) {
       if (style == null) return baseXfIndex ?? 0;
       if (typeof style === 'number') return style;
@@ -265,6 +293,10 @@
       const baseFontId = parseInt(baseXf?.getAttribute('fontId') || '0', 10);
       const baseFillId = parseInt(baseXf?.getAttribute('fillId') || '0', 10);
       const baseBorderId = parseInt(baseXf?.getAttribute('borderId') || '0', 10);
+      const baseNumFmtId = baseXf?.getAttribute('numFmtId') || '0';
+      const nfInput = style.nf !== undefined ? style.nf : (style.numFmt !== undefined ? style.numFmt : style.numberFormat);
+      const numFmtId = nfInput !== undefined ? resolveNumFmtId(nfInput, baseNumFmtId) : baseNumFmtId;
+      const numFmtChanged = nfInput !== undefined && String(numFmtId) !== String(baseNumFmtId || '0');
 
       /* ---- 字体 ---- */
       let fontId = baseFontId;
@@ -334,6 +366,7 @@
         const xf = list[i];
         if (parseInt(xf.getAttribute('fontId') || '0', 10) !== fontId) continue;
         if (parseInt(xf.getAttribute('fillId') || '0', 10) !== fillId) continue;
+        if (parseInt(xf.getAttribute('numFmtId') || '0', 10) !== parseInt(numFmtId || '0', 10)) continue;
         const al = el1(xf, 'alignment');
         if (hasAlign) {
           if (!al) continue;
@@ -345,13 +378,14 @@
       }
 
       const xf = mk(stylesDoc, 'xf');
-      xf.setAttribute('numFmtId', baseXf?.getAttribute('numFmtId') || '0');
+      xf.setAttribute('numFmtId', String(numFmtId || '0'));
       xf.setAttribute('fontId', String(fontId));
       xf.setAttribute('fillId', String(fillId));
       xf.setAttribute('borderId', String(baseBorderId));
       xf.setAttribute('xfId', '0');
       if (fontDirty) xf.setAttribute('applyFont', '1');
       if (bg) xf.setAttribute('applyFill', '1');
+      if (numFmtChanged) xf.setAttribute('applyNumberFormat', '1');
       if (hasAlign) {
         xf.setAttribute('applyAlignment', '1');
         const al = mk(stylesDoc, 'alignment');
@@ -376,22 +410,181 @@
       return 'FF000000';
     }
 
-    let added = 0;
     const origCount = kids(cellXfsEl).length;
     return {
       resolve,
       doc: stylesDoc,
       get added() { return kids(cellXfsEl).length - origCount; },
+      get numFmtsAdded() { return numFmtsAdded; },
     };
   }
 
   /* ================= 写回 ================= */
+  function escXml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function relsPathOfPart(part) {
+    const i = part.lastIndexOf('/');
+    if (i < 0) return `_rels/${part}.rels`;
+    return `${part.slice(0, i)}/_rels/${part.slice(i + 1)}.rels`;
+  }
+
+  function normalizeMergeRef(raw) {
+    const ref = String(raw || '').trim().toUpperCase();
+    if (!ref) return null;
+    if (ref.includes(':')) {
+      const [a, b] = ref.split(':');
+      const A = refToRC(a), B = refToRC(b);
+      if (!A || !B) return null;
+      const r1 = Math.min(A.r, B.r), r2 = Math.max(A.r, B.r);
+      const c1 = Math.min(A.c, B.c), c2 = Math.max(A.c, B.c);
+      if (r1 === r2 && c1 === c2) return rcToRef(r1, c1);
+      return `${rcToRef(r1, c1)}:${rcToRef(r2, c2)}`;
+    }
+    const A = refToRC(ref);
+    return A ? rcToRef(A.r, A.c) : null;
+  }
+
+  function applyMerges(doc, merges) {
+    const refs = [];
+    const seen = new Set();
+    for (const raw of merges || []) {
+      const norm = normalizeMergeRef(raw);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      refs.push(norm);
+    }
+    let mergeEl = el1(doc, 'mergeCells');
+    const existing = mergeEl
+      ? kids(mergeEl).filter((x) => x.localName === 'mergeCell').map((x) => x.getAttribute('ref')).filter(Boolean)
+      : [];
+    if (existing.length === refs.length && existing.every((r, i) => r === refs[i])) return false;
+    if (!refs.length) {
+      if (mergeEl && mergeEl.parentNode) {
+        mergeEl.parentNode.removeChild(mergeEl);
+        return true;
+      }
+      return false;
+    }
+    if (!mergeEl) {
+      mergeEl = mk(doc, 'mergeCells');
+      const sd = el1(doc, 'sheetData');
+      if (sd && sd.parentNode) sd.parentNode.insertBefore(mergeEl, sd.nextSibling);
+      else doc.documentElement.appendChild(mergeEl);
+    }
+    for (const c of [...kids(mergeEl)]) if (c.localName === 'mergeCell') mergeEl.removeChild(c);
+    for (const ref of refs) {
+      const m = mk(doc, 'mergeCell');
+      m.setAttribute('ref', ref);
+      mergeEl.appendChild(m);
+    }
+    mergeEl.setAttribute('count', String(refs.length));
+    return true;
+  }
+
+  function buildWorksheetDoc(snap, styleBook, report) {
+    const doc = new DOMParser().parseFromString(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="${NS}" xmlns:r="${NS_R}"><sheetData/></worksheet>`,
+      'application/xml'
+    );
+    const sheetData = el1(doc, 'sheetData');
+    const cellData = snap.cellData || snap.data || {};
+    const wanted = [];
+    for (const [rStr, cols] of Object.entries(cellData)) {
+      const r = parseInt(rStr, 10);
+      if (!Number.isFinite(r)) continue;
+      for (const [cStr, cell] of Object.entries(cols || {})) {
+        const c = parseInt(cStr, 10);
+        if (!Number.isFinite(c) || !cell) continue;
+        const v = cell.v;
+        const f = cell.f;
+        if ((v == null || v === '') && !f) continue;
+        wanted.push({ r, c, cell });
+      }
+    }
+    wanted.sort((a, b) => a.r - b.r || a.c - b.c);
+    for (const { r, c, cell } of wanted) {
+      const rowEl = ensureRow(doc, sheetData, r);
+      const cEl = mk(doc, 'c');
+      cEl.setAttribute('r', rcToRef(r, c));
+      const style = cell.s ?? cell.style ?? null;
+      const xf = style != null ? styleBook.resolve(style, 0) : 0;
+      cEl.setAttribute('s', String(xf));
+      const formula = cell.f || null;
+      if (formula) report.formulasTouched++;
+      writeCell(doc, cEl, cell.v, formula, styleBook, style, 0, false);
+      insertCellInRow(rowEl, cEl, c);
+    }
+    recomputeDimension(doc, sheetData);
+    if (Array.isArray(snap.merges)) applyMerges(doc, snap.merges);
+    return doc;
+  }
+
+  function ensureCTDoc(files, dec, state) {
+    if (state.doc) return state.doc;
+    if (!files['[Content_Types].xml']) return null;
+    state.doc = new DOMParser().parseFromString(dec.decode(files['[Content_Types].xml']), 'application/xml');
+    return state.doc;
+  }
+
+  function ctAddOverride(state, files, dec, partPath, contentType) {
+    const doc = ensureCTDoc(files, dec, state);
+    if (!doc) return;
+    const abs = '/' + partPath.replace(/^\/+/, '');
+    for (const el of [...doc.documentElement.children]) {
+      if (el.localName === 'Override' && el.getAttribute('PartName') === abs) return;
+    }
+    const frag = new DOMParser().parseFromString(
+      `<Override xmlns="http://schemas.openxmlformats.org/package/2006/content-types" PartName="${escXml(abs)}" ContentType="${escXml(contentType)}"/>`,
+      'application/xml'
+    );
+    doc.documentElement.appendChild(doc.importNode(frag.documentElement, true));
+    state.dirty = true;
+  }
+
+  function ctRemoveOverride(state, files, dec, partPath) {
+    if (!files['[Content_Types].xml']) return;
+    const doc = ensureCTDoc(files, dec, state);
+    if (!doc) return;
+    const abs = '/' + partPath.replace(/^\/+/, '');
+    for (const el of [...doc.documentElement.children]) {
+      if (el.localName === 'Override' && el.getAttribute('PartName') === abs) {
+        doc.documentElement.removeChild(el);
+        state.dirty = true;
+      }
+    }
+  }
+
+  function sanitizeSheetName(raw) {
+    let name = String(raw == null ? '' : raw).replace(/[\[\]:*?\/\\]/g, '_').trim();
+    if (!name) name = 'Sheet';
+    if (name.length > 31) name = name.slice(0, 31);
+    return name;
+  }
+
   async function patchXlsx(originalBytes, workbook, opts = {}) {
     const Zip = getZip();
     const files = await Zip.read(originalBytes);
     const dec = new TextDecoder('utf-8');
     const enc = new TextEncoder();
-    const report = { ok: true, sheets: [], stylesAdded: 0, formulasTouched: 0, message: '' };
+    const report = {
+      ok: true,
+      sheets: [],
+      stylesAdded: 0,
+      numFmtsAdded: 0,
+      formulasTouched: 0,
+      sheetsAdded: 0,
+      sheetsDeleted: 0,
+      sheetsRenamed: 0,
+      mergesUpdated: 0,
+      changedParts: [],
+      skipped: [],
+      message: '',
+    };
+    const markChangedPart = (name) => {
+      if (!report.changedParts.includes(name)) report.changedParts.push(name);
+    };
 
     const parse = (name) => files[name]
       ? new DOMParser().parseFromString(dec.decode(files[name]), 'application/xml')
@@ -399,9 +592,13 @@
 
     const wbDoc = parse('xl/workbook.xml');
     if (!wbDoc) throw new Error('不是有效的 xlsx');
-    const relDoc = parse('xl/_rels/workbook.xml.rels');
+    const wbRelsPath = 'xl/_rels/workbook.xml.rels';
+    let relDoc = parse(wbRelsPath);
+    if (!relDoc) {
+      relDoc = new DOMParser().parseFromString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="${NS_PR}"></Relationships>`, 'application/xml');
+    }
     const relMap = new Map();
-    if (relDoc) for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
+    for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
       relMap.set(r.getAttribute('Id'), r.getAttribute('Target'));
     }
 
@@ -414,179 +611,393 @@
     const stylesDoc = parse('xl/styles.xml');
     const styleBook = createStyleBook(stylesDoc);
 
-    const sheetNodes = els(wbDoc, 'sheet');
-    const byName = new Map(sheetNodes.map((s, i) => {
-      const rid = s.getAttributeNS(NS_R, 'id') || s.getAttribute('r:id');
-      let target = (relMap.get(rid) || `worksheets/sheet${i + 1}.xml`).replace(/^\//, '').replace(/^xl\//, '');
-      return [s.getAttribute('name'), { node: s, path: 'xl/' + target }];
-    }));
+    const sheetsEl = el1(wbDoc, 'sheets');
+    const sheetNodes = sheetsEl ? kids(sheetsEl).filter((x) => x.localName === 'sheet') : [...els(wbDoc, 'sheet')];
+    let maxSheetId = 0;
+    const existingSheets = sheetNodes.map((node, i) => {
+      const sheetId = parseInt(node.getAttribute('sheetId') || String(i + 1), 10) || (i + 1);
+      if (sheetId > maxSheetId) maxSheetId = sheetId;
+      const rid = node.getAttributeNS(NS_R, 'id') || node.getAttribute('r:id');
+      let target = relMap.get(rid) || `worksheets/sheet${i + 1}.xml`;
+      let norm = target.replace(/^\//, '');
+      if (norm.startsWith('xl/')) norm = norm.slice(3);
+      return {
+        node,
+        name: node.getAttribute('name') || '',
+        sheetId: String(sheetId),
+        state: node.getAttribute('state') || 'visible',
+        rid,
+        path: 'xl/' + norm,
+      };
+    });
 
     const snapSheets = workbook.sheets || {};
-    const snapByKey = new Map();
-    for (const [key, sh] of Object.entries(snapSheets)) {
-      snapByKey.set(sh.name || key, { key, ...sh });
+    const snapEntries = Object.entries(snapSheets).map(([key, sh]) => ({ key, ...(sh || {}) }));
+    const usedSnap = new Set();
+    const deletedExisting = new Set();
+    for (const s of snapEntries) {
+      if (!s.deleted) continue;
+      const ex = existingSheets.find((e) => String(s.key) === String(e.sheetId)
+        || (s.sheetId != null && String(s.sheetId) === String(e.sheetId))
+        || (s.name && s.name === e.name));
+      if (ex) {
+        deletedExisting.add(ex);
+        usedSnap.add(s);
+      }
+    }
+    const existingMatch = new Map();
+    for (const ex of existingSheets) {
+      if (deletedExisting.has(ex)) continue;
+      let snap = snapEntries.find((s) => !s.deleted && !usedSnap.has(s)
+        && (String(s.key) === String(ex.sheetId) || (s.sheetId != null && String(s.sheetId) === String(ex.sheetId))));
+      if (!snap) {
+        snap = snapEntries.find((s) => !s.deleted && !usedSnap.has(s) && s.name && s.name === ex.name);
+      }
+      if (snap) {
+        usedSnap.add(snap);
+        existingMatch.set(ex, snap);
+      }
+    }
+    const newSheetEntries = snapEntries.filter((s) => !s.deleted && !usedSnap.has(s) && (s.new === true || s.name));
+
+    const finalSheetCount = existingSheets.length - deletedExisting.size + newSheetEntries.length;
+    if (finalSheetCount < 1) {
+      report.ok = false;
+      report.message = '至少保留一个工作表';
+      return { bytes: null, report };
     }
 
-    let touched = false;
-    const modifiedDocs = new Map();   // path -> 已被就地修改的 DOM，打包时直接用这份
-
-    for (const [name, info] of byName) {
-      const snap = snapByKey.get(name);
-      if (!snap) continue;
-      const doc = parse(info.path);
-      if (!doc) continue;
-
-      let sheetData = el1(doc, 'sheetData');
-      if (!sheetData) {
-        sheetData = mk(doc, 'sheetData');
-        doc.documentElement.appendChild(sheetData);
+    const allSheetNames = existingSheets.filter((e) => !deletedExisting.has(e)).map((e) => e.name);
+    const uniqueSheetName = (raw, autoSuffix) => {
+      let base = sanitizeSheetName(raw);
+      if (!allSheetNames.some((n) => n.toLowerCase() === base.toLowerCase())) {
+        allSheetNames.push(base);
+        return base;
       }
-
-      const st = { name, modified: 0, added: 0, deleted: 0, skipped: 0 };
-      // 合并区域内的空格子是占位用的，删了会破坏合并结构
-      const mergedRanges = [];
-      for (const mc of els(doc, 'mergeCell')) {
-        const ref = mc.getAttribute('ref') || '';
-        const [a, b] = ref.split(':');
-        const A = refToRC(a), B = refToRC(b || a);
-        if (A && B) mergedRanges.push({ r1: A.r, c1: A.c, r2: B.r, c2: B.c });
-      }
-      const inMerged = (r, c) => mergedRanges.some((m) => r >= m.r1 && r <= m.r2 && c >= m.c1 && c <= m.c2);
-      const cellData = snap.cellData || snap.data || {};
-      const existing = new Map();
-
-      for (const row of [...kids(sheetData)]) {
-        if (row.localName !== 'row') continue;
-        for (const c of kids(row)) {
-          if (c.localName !== 'c') continue;
-          const ref = c.getAttribute('r');
-          if (ref) existing.set(ref, { c, row });
+      if (!autoSuffix) return null;
+      for (let i = 2; i < 1000; i++) {
+        const suffix = ` (${i})`;
+        const candidate = base.slice(0, 31 - suffix.length) + suffix;
+        if (!allSheetNames.some((n) => n.toLowerCase() === candidate.toLowerCase())) {
+          allSheetNames.push(candidate);
+          return candidate;
         }
       }
+      return null;
+    };
 
-      const wanted = new Map();
-      for (const [rStr, cols] of Object.entries(cellData)) {
-        const r = parseInt(rStr, 10);
-        if (!Number.isFinite(r)) continue;
-        for (const [cStr, cell] of Object.entries(cols || {})) {
-          const c = parseInt(cStr, 10);
-          if (!Number.isFinite(c)) continue;
-          if (!cell) continue;
-          const v = cell.v;
-          const f = cell.f;
-          if ((v == null || v === '') && !f) continue;
-          wanted.set(rcToRef(r, c), { cell, r, c });
-        }
+    let wbDirty = false;
+    let relDirty = false;
+    const ctState = { doc: null, dirty: false };
+    const modifiedDocs = new Map();
+    const newFileData = new Map();
+    const deletedFiles = new Set();
+
+    /* ---- 现有工作表：改名 / 单元格 / 合并区域 ---- */
+    const maxRowBySheet = new Map();
+    for (const ex of existingSheets) {
+      if (deletedExisting.has(ex)) {
+        report.sheets.push({ name: ex.name, sheetId: ex.sheetId, modified: 0, added: 0, deleted: 1, skipped: 0, deletedSheet: true });
+        continue;
       }
+      const snap = existingMatch.get(ex) || null;
+      const st = {
+        name: ex.name,
+        sheetId: ex.sheetId,
+        modified: 0,
+        added: 0,
+        deleted: 0,
+        skipped: 0,
+        renamed: false,
+        mergesUpdated: false,
+      };
+      let sheetChanged = false;
 
-      // 修改 / 新增
-      for (const [ref, w] of wanted) {
-        const old = existing.get(ref);
-        const target = w.cell;
-        const val = target.v;
-        const formula = target.f || null;
-        const style = target.s ?? target.style ?? null;
-
-        if (old) {
-          const prev = decodeCell(old.c, sharedStrings);
-          const valProvided = val !== undefined && val !== null;
-          // 只给了公式没给值 → 视为不改结果值，缓存值原样保留
-          const sameVal = valProvided ? (prev.v === val) : true;
-          const sameF = (prev.f || null) === formula;
-          const wantXf = style == null ? null : styleBook.resolve(style, prev.s);
-          const sameStyle = wantXf == null || wantXf === prev.s;
-          if (sameVal && sameF && sameStyle) continue;
-
-          writeCell(doc, old.c, val, formula, styleBook, style, prev.s, !valProvided);
-          if (wantXf != null) old.c.setAttribute('s', String(wantXf));
-          st.modified++;
-          if (formula) report.formulasTouched++;
-          touched = true;
+      if (snap && snap.name && snap.name !== ex.name) {
+        const wantedName = sanitizeSheetName(snap.name);
+        const duplicate = allSheetNames.some((n) => n !== ex.name && n.toLowerCase() === wantedName.toLowerCase());
+        if (wantedName && !duplicate && wantedName.length <= 31) {
+          ex.node.setAttribute('name', wantedName);
+          const oldName = ex.name;
+          ex.name = wantedName;
+          const idx = allSheetNames.indexOf(oldName);
+          if (idx >= 0) allSheetNames[idx] = wantedName;
+          st.name = wantedName;
+          st.renamed = true;
+          report.sheetsRenamed++;
+          wbDirty = true;
         } else {
-          const rowEl = ensureRow(doc, sheetData, w.r);
-          const cEl = mk(doc, 'c');
-          cEl.setAttribute('r', ref);
-          // 样式从同列上方继承，找不到就从同行左侧继承
-          const baseXf = inheritXf(existing, ref, w.r, w.c);
-          const xf = style != null ? styleBook.resolve(style, baseXf) : baseXf;
-          cEl.setAttribute('s', String(xf));
-          writeCell(doc, cEl, val, formula, styleBook, style, baseXf, true);
-          insertCellInRow(rowEl, cEl, w.c);
-          existing.set(ref, { c: cEl, row: rowEl });
-          st.added++;
-          if (formula) report.formulasTouched++;
-          touched = true;
+          st.skipped++;
+          report.skipped.push({ sheet: ex.name, reason: '工作表名称无效或重复: ' + snap.name });
         }
       }
 
-      // 删除：只认显式标记（cell === null 或 { deleted: true }）
-      // 光有 v:null 不算删除 —— Univer 常见 {v:null} 占位，合并单元格里也有空壳，
-      // 拿「空」当「删」会误伤，且读一遍再存一遍就变成有差异了。
-      for (const [ref, old] of existing) {
-        if (wanted.has(ref)) continue;
-        const rc = refToRC(ref);
-        if (!rc) continue;
-        const rowData = cellData[rc.r];
-        if (!rowData || !(rc.c in rowData)) continue;
-        const cell = rowData[rc.c];
-        const explicitDelete = cell === null || (cell && cell.deleted === true);
-        if (!explicitDelete) continue;
-        if (inMerged(rc.r, rc.c)) { st.skipped++; continue; }   // 合并区域内的空壳不能删
-        old.row.removeChild(old.c);
-        if (!kids(old.row).length) old.row.parentNode.removeChild(old.row);
-        existing.delete(ref);
-        st.deleted++;
-        touched = true;
-      }
+      if (snap) {
+        const doc = parse(ex.path);
+        if (doc) {
+          if (snap.merges !== undefined) {
+            if (applyMerges(doc, Array.isArray(snap.merges) ? snap.merges : [])) {
+              st.mergesUpdated = true;
+              report.mergesUpdated++;
+              sheetChanged = true;
+            }
+          }
+          let sheetData = el1(doc, 'sheetData');
+          if (!sheetData) {
+            sheetData = mk(doc, 'sheetData');
+            const mergeEl = el1(doc, 'mergeCells');
+            if (mergeEl && mergeEl.parentNode) mergeEl.parentNode.insertBefore(sheetData, mergeEl);
+            else doc.documentElement.appendChild(sheetData);
+          }
 
-      if (st.modified || st.added || st.deleted) {
-        recomputeDimension(doc, sheetData);
-        modifiedDocs.set(info.path, doc);
+          // 合并区域内的空格子是占位用的，删了会破坏合并结构
+          const mergedRanges = [];
+          for (const mc of els(doc, 'mergeCell')) {
+            const ref = mc.getAttribute('ref') || '';
+            const [a, b] = ref.split(':');
+            const A = refToRC(a), B = refToRC(b || a);
+            if (A && B) mergedRanges.push({ r1: A.r, c1: A.c, r2: B.r, c2: B.c });
+          }
+          const inMerged = (r, c) => mergedRanges.some((m) => r >= m.r1 && r <= m.r2 && c >= m.c1 && c <= m.c2);
+          const cellData = snap.cellData || snap.data || {};
+          const existing = new Map();
+
+          for (const row of [...kids(sheetData)]) {
+            if (row.localName !== 'row') continue;
+            for (const c of kids(row)) {
+              if (c.localName !== 'c') continue;
+              const ref = c.getAttribute('r');
+              if (ref) existing.set(ref, { c, row });
+            }
+          }
+
+          const wanted = new Map();
+          for (const [rStr, cols] of Object.entries(cellData)) {
+            const r = parseInt(rStr, 10);
+            if (!Number.isFinite(r)) continue;
+            for (const [cStr, cell] of Object.entries(cols || {})) {
+              const c = parseInt(cStr, 10);
+              if (!Number.isFinite(c)) continue;
+              if (!cell) continue;
+              const v = cell.v;
+              const f = cell.f;
+              if ((v == null || v === '') && !f) continue;
+              wanted.set(rcToRef(r, c), { cell, r, c });
+            }
+          }
+
+          // 修改 / 新增
+          for (const [ref, w] of wanted) {
+            const old = existing.get(ref);
+            const target = w.cell;
+            const val = target.v;
+            const formula = target.f || null;
+            const style = target.s ?? target.style ?? null;
+
+            if (old) {
+              const prev = decodeCell(old.c, sharedStrings);
+              const valProvided = val !== undefined && val !== null;
+              const sameVal = valProvided ? (prev.v === val) : true;
+              const sameF = (prev.f || null) === formula;
+              const wantXf = style == null ? null : styleBook.resolve(style, prev.s);
+              const sameStyle = wantXf == null || wantXf === prev.s;
+              if (sameVal && sameF && sameStyle) continue;
+
+              writeCell(doc, old.c, val, formula, styleBook, style, prev.s, !valProvided);
+              if (wantXf != null) old.c.setAttribute('s', String(wantXf));
+              st.modified++;
+              if (formula) report.formulasTouched++;
+              sheetChanged = true;
+            } else {
+              const rowEl = ensureRow(doc, sheetData, w.r);
+              const cEl = mk(doc, 'c');
+              cEl.setAttribute('r', ref);
+              const baseXf = inheritXf(existing, ref, w.r, w.c);
+              const xf = style != null ? styleBook.resolve(style, baseXf) : baseXf;
+              cEl.setAttribute('s', String(xf));
+              writeCell(doc, cEl, val, formula, styleBook, style, baseXf, true);
+              insertCellInRow(rowEl, cEl, w.c);
+              existing.set(ref, { c: cEl, row: rowEl });
+              st.added++;
+              if (formula) report.formulasTouched++;
+              sheetChanged = true;
+            }
+          }
+
+          // 删除：只认显式标记（cell === null 或 { deleted: true }）
+          for (const [ref, old] of existing) {
+            if (wanted.has(ref)) continue;
+            const rc = refToRC(ref);
+            if (!rc) continue;
+            const rowData = cellData[rc.r];
+            if (!rowData || !(rc.c in rowData)) continue;
+            const cell = rowData[rc.c];
+            const explicitDelete = cell === null || (cell && cell.deleted === true);
+            if (!explicitDelete) continue;
+            if (inMerged(rc.r, rc.c)) { st.skipped++; continue; }
+            old.row.removeChild(old.c);
+            if (!kids(old.row).length) old.row.parentNode.removeChild(old.row);
+            existing.delete(ref);
+            st.deleted++;
+            sheetChanged = true;
+          }
+
+          if (st.modified || st.added || st.deleted || sheetChanged) {
+            recomputeDimension(doc, sheetData);
+            modifiedDocs.set(ex.path, doc);
+          }
+        }
       }
       report.sheets.push(st);
     }
 
-    if (!touched) {
-      report.message = '无变化';
-      return { bytes: null, report };
+    /* ---- 删除工作表 ---- */
+    for (const ex of deletedExisting) {
+      if (!ex.node.parentNode) continue;
+      ex.node.parentNode.removeChild(ex.node);
+      if (ex.rid) {
+        for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
+          if (r.getAttribute('Id') === ex.rid) {
+            r.parentNode.removeChild(r);
+            relDirty = true;
+          }
+        }
+      }
+      deletedFiles.add(ex.path);
+      deletedFiles.add(relsPathOfPart(ex.path));
+      ctRemoveOverride(ctState, files, dec, ex.path);
+      report.sheetsDeleted++;
+      wbDirty = true;
     }
 
-    /* ---- 写过公式就让 Excel 打开时重算 ---- */
-    let wbDirty = false;
+    /* ---- 新增工作表 ---- */
+    let maxSheetFileNum = 0;
+    for (const name of Object.keys(files)) {
+      const m = /^xl\/worksheets\/sheet(\d+)\.xml$/.exec(name);
+      if (m) maxSheetFileNum = Math.max(maxSheetFileNum, Number(m[1]));
+    }
+    const CT_WORKSHEET = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
+    for (const s of newSheetEntries) {
+      const name = uniqueSheetName(s.name || 'Sheet', true);
+      if (!name) continue;
+      maxSheetId += 1;
+      maxSheetFileNum += 1;
+      const sheetPath = `xl/worksheets/sheet${maxSheetFileNum}.xml`;
+      const sheetId = String(maxSheetId);
+      let maxRid = 0;
+      for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
+        const m = /^rId(\d+)$/.exec(r.getAttribute('Id') || '');
+        if (m) maxRid = Math.max(maxRid, Number(m[1]));
+      }
+      const rid = `rId${maxRid + 1}`;
+
+      const sheetDoc = buildWorksheetDoc(s, styleBook, report);
+      newFileData.set(sheetPath, enc.encode(new XMLSerializer().serializeToString(sheetDoc)));
+
+      if (!sheetsEl) {
+        const created = mk(wbDoc, 'sheets');
+        const firstSheet = el1(wbDoc, 'sheets');
+        if (firstSheet) firstSheet.parentNode.insertBefore(created, firstSheet);
+        else wbDoc.documentElement.appendChild(created);
+      }
+      const sheetsContainer = el1(wbDoc, 'sheets') || sheetsEl;
+      const frag = new DOMParser().parseFromString(
+        `<sheet xmlns="${NS}" xmlns:r="${NS_R}" name="${escXml(name)}" sheetId="${sheetId}" state="${escXml(s.state || 'visible')}" r:id="${rid}"/>`,
+        'application/xml'
+      );
+      sheetsContainer.appendChild(wbDoc.importNode(frag.documentElement, true));
+
+      const relFrag = new DOMParser().parseFromString(
+        `<Relationship xmlns="${NS_PR}" Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${maxSheetFileNum}.xml"/>`,
+        'application/xml'
+      );
+      relDoc.documentElement.appendChild(relDoc.importNode(relFrag.documentElement, true));
+
+      ctAddOverride(ctState, files, dec, sheetPath, CT_WORKSHEET);
+      report.sheets.push({ name, sheetId, modified: 0, added: 1, deleted: 0, skipped: 0, newSheet: true });
+      report.sheetsAdded++;
+      wbDirty = true;
+      relDirty = true;
+    }
+
+    /* ---- workbook（重算标记 / 名称 / 表列表）---- */
     if (report.formulasTouched) {
       let calcPr = el1(wbDoc, 'calcPr');
       if (!calcPr) {
         calcPr = wbDoc.createElementNS(NS, 'calcPr');
-        wbDoc.documentElement.appendChild(calcPr);
+        const before = el1(wbDoc, 'definedNames');
+        if (before && before.parentNode) before.parentNode.insertBefore(calcPr, before.nextSibling);
+        else wbDoc.documentElement.appendChild(calcPr);
       }
       calcPr.setAttribute('fullCalcOnLoad', '1');
       wbDirty = true;
     }
+    if (deletedExisting.size) {
+      const views = [...els(wbDoc, 'workbookView')];
+      for (const v of views) {
+        const active = parseInt(v.getAttribute('activeTab') || '0', 10);
+        if (Number.isFinite(active) && active >= finalSheetCount) v.setAttribute('activeTab', '0');
+      }
+    }
 
     report.stylesAdded = styleBook.added;
+    report.numFmtsAdded = styleBook.numFmtsAdded;
 
-    /* ---- 重新打包，只替换被改过的部件 ---- */
-    const changedParts = new Map();
+    const changedPartsMap = new Map();
     if (wbDirty) {
-      changedParts.set('xl/workbook.xml', enc.encode(new XMLSerializer().serializeToString(wbDoc)));
+      changedPartsMap.set('xl/workbook.xml', enc.encode(new XMLSerializer().serializeToString(wbDoc)));
+      markChangedPart('xl/workbook.xml');
     }
-    if (stylesDoc && styleBook.added > 0) {
-      changedParts.set('xl/styles.xml', enc.encode(new XMLSerializer().serializeToString(stylesDoc)));
+    if (relDirty) {
+      changedPartsMap.set(wbRelsPath, enc.encode(new XMLSerializer().serializeToString(relDoc)));
+      markChangedPart(wbRelsPath);
+    }
+    if (ctState.dirty && ctState.doc) {
+      changedPartsMap.set('[Content_Types].xml', enc.encode(new XMLSerializer().serializeToString(ctState.doc)));
+      markChangedPart('[Content_Types].xml');
+    }
+    if (stylesDoc && (styleBook.added > 0 || styleBook.numFmtsAdded > 0)) {
+      changedPartsMap.set('xl/styles.xml', enc.encode(new XMLSerializer().serializeToString(stylesDoc)));
+      markChangedPart('xl/styles.xml');
     }
     for (const [path, doc] of modifiedDocs) {
-      changedParts.set(path, enc.encode(new XMLSerializer().serializeToString(doc)));
+      changedPartsMap.set(path, enc.encode(new XMLSerializer().serializeToString(doc)));
+      markChangedPart(path);
+    }
+    for (const [path, data] of newFileData) {
+      changedPartsMap.set(path, data);
+      markChangedPart(path);
+    }
+
+    if (!changedPartsMap.size) {
+      report.message = '无变化';
+      return { bytes: null, report };
     }
 
     const out = [];
+    const emitted = new Set();
     for (const name of Object.keys(files)) {
-      out.push({ name, data: changedParts.has(name) ? changedParts.get(name) : files[name] });
+      if (deletedFiles.has(name)) continue;
+      emitted.add(name);
+      out.push({ name, data: changedPartsMap.has(name) ? changedPartsMap.get(name) : files[name] });
+    }
+    for (const [name, data] of changedPartsMap) {
+      if (emitted.has(name)) continue;
+      out.push({ name, data });
     }
 
     const bytes = await Zip.write(out);
-    report.message = report.sheets
-      .filter((s) => s.modified || s.added || s.deleted)
-      .map((s) => `${s.name}: 改 ${s.modified} 增 ${s.added} 删 ${s.deleted}`)
-      .join('；') || '无变化';
+    const summary = report.sheets
+      .filter((s) => s.modified || s.added || s.deleted || s.renamed || s.mergesUpdated)
+      .map((s) => {
+        const parts = [];
+        if (s.renamed) parts.push('改名');
+        if (s.modified || s.added || s.deleted) parts.push(`改 ${s.modified} 增 ${s.added} 删 ${s.deleted}`);
+        if (s.mergesUpdated) parts.push('合并区已更新');
+        return `${s.name}: ${parts.join(' ')}`;
+      })
+      .join('；');
+    report.message = summary || '无变化';
     return { bytes, report };
   }
 

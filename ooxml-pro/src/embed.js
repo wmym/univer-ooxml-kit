@@ -30,6 +30,9 @@ const STYLES = `
 .ooxml-embed-grid td > div[contenteditable="true"]:focus{background:#f0f4ff;box-shadow:inset 0 0 0 2px #4257d6}
 .ooxml-embed-grid td.num > div{text-align:right}
 .ooxml-embed-pptx{padding:14px;background:#f5f5f7}
+.ooxml-embed-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:8px;background:#fafafc;border-top:1px solid #e0e0e6;font-size:12px}
+.ooxml-embed-bar button,.ooxml-embed-bar select{padding:4px 9px;border:1px solid #d5d5dd;border-radius:6px;background:#fff;font:inherit;font-size:12px;cursor:pointer}
+.ooxml-embed-bar button:hover:not(:disabled){border-color:#4257d6;color:#4257d6}
 `;
 
 function ensureStyles() {
@@ -115,6 +118,45 @@ function docTextOf(el) {
   return out.replace(/\u00a0/g, ' ').replace(/\n+$/g, '');
 }
 
+function cellParagraphsOf(cell) {
+  const paras = [''];
+  const visit = (node) => {
+    if (node.nodeType === 3) {
+      paras[paras.length - 1] += (node.nodeValue || '').replace(/\u00a0/g, ' ');
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node.tagName === 'BR') { paras.push(''); return; }
+    for (const child of node.childNodes) visit(child);
+  };
+  for (const child of cell.childNodes) visit(child);
+  return paras;
+}
+
+function buildDocxTables(editorEl) {
+  const tables = [];
+  for (const table of editorEl.querySelectorAll('table')) {
+    const rows = [];
+    const trs = [];
+    for (const child of table.children) {
+      if (child.tagName === 'TR') trs.push(child);
+      else if (child.tagName === 'THEAD' || child.tagName === 'TBODY' || child.tagName === 'TFOOT') {
+        for (const row of child.children) if (row.tagName === 'TR') trs.push(row);
+      }
+    }
+    for (const tr of trs) {
+      const cells = [];
+      for (const cell of [...tr.children]) {
+        if (cell.tagName !== 'TD' && cell.tagName !== 'TH') continue;
+        cells.push({ paragraphs: cellParagraphsOf(cell) });
+      }
+      rows.push({ cells });
+    }
+    tables.push({ rows });
+  }
+  return tables;
+}
+
 function buildDocxSnapshot(editorEl) {
   const blocks = [];
   const walkList = (list) => {
@@ -138,6 +180,7 @@ function buildDocxSnapshot(editorEl) {
       textRuns: [],
       paragraphs: [],
     },
+    tables: buildDocxTables(editorEl),
   };
 }
 
@@ -154,7 +197,9 @@ function xlsxSnapshotFromImport(sheets) {
       if (cell.s) next.s = cell.s;
       cellData[rc.r][rc.c] = next;
     }
-    out.sheets[sh.sheetId] = { name: sh.name, cellData };
+    const sheet = { name: sh.name, cellData };
+    if (Array.isArray(sh.merges)) sheet.merges = sh.merges.slice();
+    out.sheets[sh.sheetId] = sheet;
   }
   return out;
 }
@@ -318,18 +363,150 @@ export async function mountOoxmlEmbed(container, options = {}) {
     html += '</tbody></table>';
     wrap.innerHTML = html;
     root.appendChild(tabs);
+    if (state.editable) {
+      const bar = document.createElement('div');
+      bar.className = 'ooxml-embed-bar';
+      const rerender = () => { root.innerHTML = ''; renderXlsx(); };
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.textContent = '+ 工作表';
+      addBtn.setAttribute('data-xlsx-action', 'add-sheet');
+      addBtn.addEventListener('click', () => {
+        let n = book.sheets.length + 1;
+        const names = new Set(book.sheets.map((s) => s.name));
+        let name = `Sheet${n}`;
+        while (names.has(name)) name = `Sheet${++n}`;
+        const key = `new_${Date.now()}_${n}`;
+        snapshot.sheets[key] = { name, new: true, cellData: {}, merges: [] };
+        book.sheets.push({ sheetId: key, name, cells: new Map(), merges: [] });
+        state.xlsx.activeSheet = book.sheets.length - 1;
+        rerender();
+        emit('change', { format: state.format, filename: state.filename });
+      });
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.textContent = '重命名';
+      renameBtn.setAttribute('data-xlsx-action', 'rename-sheet');
+      renameBtn.addEventListener('click', () => {
+        const current = book.sheets[activeSheet];
+        const next = typeof prompt === 'function' ? prompt('工作表名称', current.name) : null;
+        if (!next || !next.trim() || next.trim() === current.name) return;
+        current.name = next.trim();
+        if (sheetSnap) sheetSnap.name = current.name;
+        rerender();
+        emit('change', { format: state.format, filename: state.filename });
+      });
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '删除当前表';
+      delBtn.setAttribute('data-xlsx-action', 'delete-sheet');
+      delBtn.addEventListener('click', () => {
+        if (book.sheets.length <= 1) return;
+        const current = book.sheets[activeSheet];
+        if (sheetSnap) sheetSnap.deleted = true;
+        book.sheets.splice(activeSheet, 1);
+        state.xlsx.activeSheet = Math.max(0, Math.min(activeSheet, book.sheets.length - 1));
+        rerender();
+        emit('change', { format: state.format, filename: state.filename });
+      });
+      bar.append(addBtn, renameBtn, delBtn);
+      root.appendChild(bar);
+    }
     root.appendChild(wrap);
   }
 
   function renderPptx() {
     const wrap = document.createElement('div');
     wrap.className = 'ooxml-embed-pptx';
-    wrap.innerHTML = globalThis.MiniPptx.renderPptxHtml(state.pptx.model, {
-      editable: state.editable,
-      width: options.width || 760,
-    });
+    const bar = document.createElement('div');
+    bar.className = 'ooxml-embed-bar';
+    const slideSel = document.createElement('select');
+    slideSel.setAttribute('data-pptx-slide-select', '');
+    const body = document.createElement('div');
     root.appendChild(wrap);
+    wrap.appendChild(body);
+    if (state.editable) wrap.appendChild(bar);
     state.pptx.container = wrap;
+    state.pptx.body = body;
+    state.pptx.slideSel = slideSel;
+
+    const getSlideIdx = () => {
+      const idx = Number(slideSel.value);
+      const slides = state.pptx.model.slides;
+      return Number.isFinite(idx) && idx >= 0 && idx < slides.length ? idx : 0;
+    };
+    const syncEdits = () => {
+      const M = globalThis.MiniPptx;
+      M.applyDomEdits(state.pptx.model, wrap);
+      return M;
+    };
+    const rerender = () => {
+      const model = state.pptx.model;
+      slideSel.innerHTML = model.slides.map((s, i) => {
+        const title = (s.shapes || []).map((sh) => sh.paragraphs?.[0]?.text).find(Boolean) || `幻灯片 ${i + 1}`;
+        return `<option value="${i}">${i + 1}. ${escapeHtml(title.slice(0, 24))}</option>`;
+      }).join('');
+      slideSel.value = String(Math.min(state.pptx.activeSlide || 0, Math.max(0, model.slides.length - 1)));
+      body.innerHTML = globalThis.MiniPptx.renderPptxHtml(model, {
+        editable: state.editable,
+        width: options.width || 760,
+      });
+    };
+    const applyAction = (fn) => {
+      if (!state.editable) return;
+      try {
+        const M = syncEdits();
+        state.pptx.activeSlide = getSlideIdx();
+        fn(M, state.pptx.model, state.pptx.activeSlide);
+        rerender();
+        emit('change', { format: state.format, filename: state.filename });
+      } catch (e) {
+        emit('error', { error: e, format: state.format, filename: state.filename });
+      }
+    };
+    state.pptx.rerender = rerender;
+    if (state.editable) {
+      slideSel.addEventListener('change', () => {
+        state.pptx.activeSlide = getSlideIdx();
+      });
+      const mkBtn = (label, action, fn) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.setAttribute('data-pptx-action', action);
+        btn.addEventListener('click', () => applyAction(fn));
+        return btn;
+      };
+      const firstTable = (slide) => (slide.shapes || []).find((sh) => sh.kind === 'table');
+      const addTextShape = (slide) => {
+        const text = '新增文本框';
+        slide.shapes.push({
+          id: `new-${Date.now()}`,
+          name: 'Text Box',
+          kind: 'shape',
+          editable: true,
+          x: 914400, y: 3000000, cx: 3500000, cy: 600000,
+          paragraphs: [{ text, runs: [{ text }], align: null, level: 0, bullet: false, complex: false }],
+          new: true,
+        });
+      };
+      bar.append(
+        slideSel,
+        mkBtn('复制页', 'duplicate-slide', (M, model, idx) => M.duplicateModelSlide(model, idx)),
+        mkBtn('新增空白页', 'blank-slide', (M, model) => {
+          model.slides.push({ newSlide: true, shapes: [], layoutPart: model.slides[0]?.layoutPart || null, index: model.slides.length });
+        }),
+        mkBtn('删除页', 'delete-slide', (M, model, idx) => M.deleteModelSlide(model, idx)),
+        mkBtn('上移', 'move-slide-up', (M, model, idx) => M.moveModelSlide(model, idx, idx - 1)),
+        mkBtn('下移', 'move-slide-down', (M, model, idx) => M.moveModelSlide(model, idx, idx + 1)),
+        mkBtn('+ 文本框', 'add-textbox', (M, model, idx) => addTextShape(model.slides[idx])),
+        mkBtn('表格+行', 'table-add-row', (M, model, idx) => M.addTableRow(firstTable(model.slides[idx]))),
+        mkBtn('表格-行', 'table-del-row', (M, model, idx) => M.deleteTableRow(firstTable(model.slides[idx]))),
+        mkBtn('表格+列', 'table-add-col', (M, model, idx) => M.addTableColumn(firstTable(model.slides[idx]))),
+        mkBtn('表格-列', 'table-del-col', (M, model, idx) => M.deleteTableColumn(firstTable(model.slides[idx])))
+      );
+    }
+    rerender();
   }
 
   function getSnapshot() {

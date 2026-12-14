@@ -72,7 +72,9 @@ const html = `<!doctype html>
   table.grid td.num div{text-align:right}
   .empty{color:#ccc;font-style:italic;padding:40px;text-align:center}
   #pptxView{display:none}
-  .pptx-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:12.5px;color:#888}
+  .pptx-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:12.5px;color:#888;flex-wrap:wrap}
+  .pptx-toolbar button,.pptx-toolbar select{padding:5px 9px;border:1px solid #d5d5dd;border-radius:6px;background:#fff;font:inherit;font-size:12px;cursor:pointer;color:#333}
+  .sheet-bar{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}
   .pptx-paragraph:focus{box-shadow:0 0 0 2px rgba(66,87,214,.35);border-radius:3px}
 </style>
 </head>
@@ -103,11 +105,29 @@ const html = `<!doctype html>
     <h2>2 · 编辑区</h2>
     <div id="docView"><div id="editor" contenteditable="true"></div></div>
     <div id="sheetView">
+      <div class="sheet-bar">
+        <button id="btnAddSheet" type="button">+ 工作表</button>
+        <button id="btnRenameSheet" type="button">重命名</button>
+        <button id="btnDelSheet" type="button">删除当前表</button>
+      </div>
       <div class="tabs" id="tabs"></div>
       <div id="gridWrap"></div>
     </div>
     <div id="pptxView">
-      <div class="pptx-toolbar">直接点击幻灯片中的文字编辑（占位符/文本框/表格）</div>
+      <div class="pptx-toolbar">
+        <span>点击幻灯片文字编辑</span>
+        <select id="pptxSlideSel"></select>
+        <button type="button" data-pptx-action="duplicate-slide">复制页</button>
+        <button type="button" data-pptx-action="blank-slide">新增空白页</button>
+        <button type="button" data-pptx-action="delete-slide">删除页</button>
+        <button type="button" data-pptx-action="move-slide-up">上移</button>
+        <button type="button" data-pptx-action="move-slide-down">下移</button>
+        <button type="button" data-pptx-action="add-textbox">+ 文本框</button>
+        <button type="button" data-pptx-action="table-add-row">表格+行</button>
+        <button type="button" data-pptx-action="table-del-row">表格-行</button>
+        <button type="button" data-pptx-action="table-add-col">表格+列</button>
+        <button type="button" data-pptx-action="table-del-col">表格-列</button>
+      </div>
       <div id="pptxSlides"></div>
     </div>
     <div id="placeholder" class="empty">载入文件后这里会出现内容</div>
@@ -159,15 +179,15 @@ async function loadFile(file) {
       var s = r.stats || {};
       log('<span class="k">docx 解析成功</span> 段落 ' + (s.paragraphs != null ? s.paragraphs : '?') + ' · 图片 ' + (s.images || 0) + ' · 表格 ' + (s.tables || 0));
       (r.warnings || []).forEach(function (w) { log('<span class="w">⚠ ' + w + '</span>'); });
-      $('hint').textContent = '改完点「保存到原文件」——页眉页脚、图片、表格、样式索引都不会动。';
+      $('hint').textContent = '改完点「保存到原文件」——正文段落与表格单元格都可直接编辑，页眉页脚、图片、样式索引都不会动。';
     } else if (name.endsWith('.pptx')) {
       currentType = 'pptx';
       pptxModel = await MiniPptx.readPptx(originalBytes);
-      $('pptxSlides').innerHTML = MiniPptx.renderPptxHtml(pptxModel, { editable: true, width: 760 });
+      renderPptxDemo();
       show('pptx');
       var ps = pptxModel.stats || {};
       log('<span class="k">pptx 解析成功</span> 幻灯片 ' + ps.slides + ' · 文本框 ' + ps.shapes + ' · 表格 ' + ps.tables + ' · 段落 ' + ps.paragraphs);
-      $('hint').textContent = '直接改幻灯片里的文字。仅修改过的 slide XML 会被重写，母版/主题/图片/备注等部件原样保留。';
+      $('hint').textContent = '直接改幻灯片文字或使用上方工具复制/新增/删除/重排页面、增删文本框和表格行列。仅修改过的 slide XML 会被重写，母版/主题/图片/备注等部件原样保留。';
     } else {
       currentType = 'xlsx';
       book = await MiniXlsx.readXlsx(originalBytes);
@@ -177,7 +197,7 @@ async function loadFile(file) {
       show('xlsx');
       log('<span class="k">xlsx 解析成功</span> ' + book.sheets.length + ' 张表 · 共 ' +
           book.sheets.reduce(function (a, x) { return a + x.cells.size; }, 0) + ' 个单元格');
-      $('hint').textContent = '直接改格子。公式格显示的是缓存值，改了会和原公式冲突，建议只往空单元格加内容。';
+      $('hint').textContent = '直接改格子，支持上方工作表重命名/新增/删除；合并区域的空格子受保护，公式格建议只往空单元格加内容。';
     }
     $('btnPatch').disabled = false;
     $('btnExport').disabled = currentType !== 'docx';
@@ -191,12 +211,73 @@ function renderTabs() {
   var tabs = $('tabs');
   tabs.innerHTML = '';
   book.sheets.forEach(function (sh, i) {
+    if (sh.deleted) return;
     var b = document.createElement('div');
     b.className = 'tab' + (i === activeSheet ? ' on' : '');
     b.textContent = sh.name;
     b.onclick = function () { activeSheet = i; renderTabs(); renderGrid(); };
     tabs.appendChild(b);
   });
+}
+
+function renderPptxDemo() {
+  var sel = $('pptxSlideSel');
+  if (pptxModel && pptxModel.slides) {
+    sel.innerHTML = pptxModel.slides.map(function (s, i) {
+      var title = '';
+      (s.shapes || []).forEach(function (sh) {
+        if (!title && sh.paragraphs && sh.paragraphs[0] && sh.paragraphs[0].text) title = sh.paragraphs[0].text;
+      });
+      return '<option value="' + i + '">' + (i + 1) + '. ' + escapeHtml((title || '幻灯片 ' + (i + 1)).slice(0, 24)) + '</option>';
+    }).join('');
+  }
+  $('pptxSlides').innerHTML = MiniPptx.renderPptxHtml(pptxModel, { editable: true, width: 760 });
+}
+
+function pptxActiveIndex() {
+  var idx = parseInt($('pptxSlideSel').value, 10);
+  if (!isFinite(idx) || idx < 0 || idx >= pptxModel.slides.length) idx = 0;
+  return idx;
+}
+
+function pptxAction(action) {
+  if (!pptxModel) return;
+  try {
+    MiniPptx.applyDomEdits(pptxModel, $('pptxView'));
+    var idx = pptxActiveIndex();
+    var slide = pptxModel.slides[idx];
+    var tableOf = function (sl) {
+      for (var i = 0; i < (sl.shapes || []).length; i++) if (sl.shapes[i].kind === 'table') return sl.shapes[i];
+      throw new Error('当前页没有表格');
+    };
+    var nextSel = null;
+    if (action === 'duplicate-slide') { MiniPptx.duplicateModelSlide(pptxModel, idx); nextSel = idx + 1; }
+    else if (action === 'blank-slide') {
+      pptxModel.slides.push({ newSlide: true, shapes: [], layoutPart: pptxModel.slides[0] && pptxModel.slides[0].layoutPart || null, index: pptxModel.slides.length });
+      nextSel = pptxModel.slides.length - 1;
+    }
+    else if (action === 'delete-slide') { MiniPptx.deleteModelSlide(pptxModel, idx); nextSel = Math.max(0, Math.min(idx, pptxModel.slides.length - 1)); }
+    else if (action === 'move-slide-up') { MiniPptx.moveModelSlide(pptxModel, idx, idx - 1); nextSel = Math.max(0, idx - 1); }
+    else if (action === 'move-slide-down') { MiniPptx.moveModelSlide(pptxModel, idx, idx + 1); nextSel = Math.min(pptxModel.slides.length - 1, idx + 1); }
+    else if (action === 'add-textbox') {
+      var text = '新增文本框';
+      slide.shapes.push({
+        id: 'new-' + Date.now(), name: 'Text Box', kind: 'shape', editable: true,
+        x: 914400, y: 3000000, cx: 3500000, cy: 600000,
+        paragraphs: [{ text: text, runs: [{ text: text }], align: null, level: 0, bullet: false, complex: false }],
+        new: true
+      });
+    }
+    else if (action === 'table-add-row') MiniPptx.addTableRow(tableOf(slide));
+    else if (action === 'table-del-row') MiniPptx.deleteTableRow(tableOf(slide));
+    else if (action === 'table-add-col') MiniPptx.addTableColumn(tableOf(slide));
+    else if (action === 'table-del-col') MiniPptx.deleteTableColumn(tableOf(slide));
+    renderPptxDemo();
+    if (nextSel != null) $('pptxSlideSel').value = String(nextSel);
+    log('<span class="k">幻灯片操作</span> ' + action + ' · 当前 ' + pptxModel.slides.length + ' 页');
+  } catch (e) {
+    log('<span class="e">操作失败: ' + e.message + '</span>');
+  }
 }
 
 function cellAt(sh, r, c) {
@@ -206,6 +287,7 @@ function cellAt(sh, r, c) {
 
 function renderGrid() {
   var sh = book.sheets[activeSheet];
+  if (!sh || sh.deleted) return;
   var maxR = 0, maxC = 0;
   sh.cells.forEach(function (cell, ref) {
     var rc = MiniXlsx.refToRC(ref);
@@ -269,7 +351,14 @@ function buildXlsxSnapshot() {
 
   var out = { sheets: {} };
   book.sheets.forEach(function (s, idx) {
-    if (idx === activeSheet) { out.sheets[s.sheetId] = { name: s.name, cellData: cellData }; return; }
+    if (s.deleted) { out.sheets[s.sheetId] = { name: s.name, deleted: true }; return; }
+    var merges = s.merges && s.merges.length ? { merges: s.merges } : {};
+    if (idx === activeSheet) {
+      var entry = Object.assign({ name: s.name, cellData: cellData }, merges);
+      if (s.isNew) entry.new = true;
+      out.sheets[s.sheetId] = entry;
+      return;
+    }
     var cd = {};
     s.cells.forEach(function (cl, ref) {
       var rc = MiniXlsx.refToRC(ref);
@@ -278,7 +367,9 @@ function buildXlsxSnapshot() {
       if (cl.f) cd[rc.r][rc.c].f = cl.f;
       if (cl.s) cd[rc.r][rc.c].s = cl.s;
     });
-    out.sheets[s.sheetId] = { name: s.name, cellData: cd };
+    var entry2 = Object.assign({ name: s.name, cellData: cd }, merges);
+    if (s.isNew) entry2.new = true;
+    out.sheets[s.sheetId] = entry2;
   });
   return out;
 }
@@ -300,7 +391,39 @@ function buildDocSnapshot() {
     }
   };
   walk(editor);
-  return { body: { dataStream: blocks.map(function (t) { return t + '\\r'; }).join(''), textRuns: [], paragraphs: [] } };
+  var tables = [];
+  var tbls = editor.querySelectorAll('table');
+  for (var ti = 0; ti < tbls.length; ti++) {
+    var rows = [];
+    var trs = [];
+    for (var tc0 = 0; tc0 < tbls[ti].children.length; tc0++) {
+      var tchild = tbls[ti].children[tc0];
+      if (tchild.tagName === 'TR') trs.push(tchild);
+      else if (tchild.tagName === 'THEAD' || tchild.tagName === 'TBODY' || tchild.tagName === 'TFOOT') {
+        for (var tc1 = 0; tc1 < tchild.children.length; tc1++) {
+          if (tchild.children[tc1].tagName === 'TR') trs.push(tchild.children[tc1]);
+        }
+      }
+    }
+    for (var ri = 0; ri < trs.length; ri++) {
+      var cells = [];
+      var tcs = trs[ri].children;
+      for (var ci = 0; ci < tcs.length; ci++) {
+        if (tcs[ci].tagName !== 'TD' && tcs[ci].tagName !== 'TH') continue;
+        var paras = [''];
+        (function walkCell(n) {
+          if (n.nodeType === 3) { paras[paras.length - 1] += (n.nodeValue || '').replace(/\\u00a0/g, ' '); return; }
+          if (n.nodeType !== 1) return;
+          if (n.tagName === 'BR') { paras.push(''); return; }
+          for (var k = 0; k < n.childNodes.length; k++) walkCell(n.childNodes[k]);
+        })(tcs[ci]);
+        cells.push({ paragraphs: paras });
+      }
+      rows.push({ cells: cells });
+    }
+    tables.push({ rows: rows });
+  }
+  return { body: { dataStream: blocks.map(function (t) { return t + '\\r'; }).join(''), textRuns: [], paragraphs: [] }, tables: tables };
 }
 
 function download(bytes, name) {
@@ -382,6 +505,48 @@ fileInput.addEventListener('change', function (e) { if (e.target.files[0]) loadF
 ['dragenter', 'dragover'].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
 ['dragleave', 'drop'].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
 drop.addEventListener('drop', function (e) { if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]); });
+
+$('pptxView').querySelectorAll('[data-pptx-action]').forEach(function (btn) {
+  btn.addEventListener('click', function () { pptxAction(btn.getAttribute('data-pptx-action')); });
+});
+
+$('btnAddSheet').addEventListener('click', function () {
+  if (!book) return;
+  var names = {};
+  book.sheets.forEach(function (s) { names[s.name] = true; });
+  var n = book.sheets.length + 1;
+  var name = 'Sheet' + n;
+  while (names[name]) name = 'Sheet' + (++n);
+  var id = 'new_' + Date.now() + '_' + n;
+  book.sheets.push({ sheetId: id, name: name, cells: new Map(), merges: [], isNew: true });
+  activeSheet = book.sheets.length - 1;
+  renderTabs(); renderGrid();
+  log('<span class="k">新增工作表</span> ' + name);
+});
+
+$('btnRenameSheet').addEventListener('click', function () {
+  if (!book) return;
+  var sh = book.sheets[activeSheet];
+  if (!sh) return;
+  var next = typeof prompt === 'function' ? prompt('工作表名称', sh.name) : null;
+  if (!next || !next.trim() || next.trim() === sh.name) return;
+  sh.name = next.trim();
+  renderTabs(); renderGrid();
+  log('<span class="k">重命名工作表</span> ' + sh.name);
+});
+
+$('btnDelSheet').addEventListener('click', function () {
+  if (!book) return;
+  var alive = book.sheets.filter(function (s) { return !s.deleted; }).length;
+  if (alive <= 1) { log('<span class="w">至少保留一张工作表</span>'); return; }
+  var sh = book.sheets[activeSheet];
+  if (!sh) return;
+  sh.deleted = true;
+  var nextIdx = book.sheets.findIndex(function (s) { return !s.deleted; });
+  activeSheet = nextIdx < 0 ? 0 : nextIdx;
+  renderTabs(); renderGrid();
+  log('<span class="k">删除工作表</span> ' + sh.name);
+});
 </script>
 </body>
 </html>

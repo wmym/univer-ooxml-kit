@@ -246,6 +246,8 @@
       skipped: [],        // 复杂段落但文本有变
       inserted: 0,
       deleted: 0,
+      tables: 0,
+      tableCellsChanged: 0,
       matchRate: 0,
       ok: true,
       message: '',
@@ -383,7 +385,66 @@
       }
     }
 
+    /* ---- 表格单元格文本（可选 snapshot.tables）---- */
+    const snapTables = Array.isArray(snapshot.tables) ? snapshot.tables : [];
+    const xmlTables = [...body.getElementsByTagNameNS(NS_W, 'tbl')];
+    report.tables = xmlTables.length;
+    for (let ti = 0; ti < Math.min(snapTables.length, xmlTables.length); ti++) {
+      const tbl = xmlTables[ti];
+      const snapTable = snapTables[ti];
+      const snapRows = normalizeTableRows(snapTable);
+      if (!snapRows) continue;
+      const rows = [...tbl.children].filter((c) => c.localName === 'tr');
+      if (rows.length !== snapRows.length) {
+        report.skipped.push({ table: ti, reason: '表格行数与快照不一致，未改动' });
+        continue;
+      }
+      for (let ri = 0; ri < rows.length; ri++) {
+        const cells = [...rows[ri].children].filter((c) => c.localName === 'tc');
+        const snapCells = snapRows[ri];
+        if (!snapCells || cells.length !== snapCells.length) {
+          report.skipped.push({ table: ti, row: ri, reason: '表格列数与快照不一致，未改动' });
+          continue;
+        }
+        for (let ci = 0; ci < cells.length; ci++) {
+          const targetParas = normalizeCellParagraphs(snapCells[ci]);
+          if (!targetParas) continue;
+          const paras = [...cells[ci].children].filter((c) => c.localName === 'p');
+          if (paras.length !== targetParas.length) {
+            report.skipped.push({ table: ti, row: ri, cell: ci, reason: '单元格段落数与快照不一致，未改动' });
+            continue;
+          }
+          let cellChanged = false;
+          for (let pi = 0; pi < paras.length; pi++) {
+            const p = paras[pi];
+            const old = paragraphText(p);
+            const target = targetParas[pi] ?? '';
+            if (old === target) continue;
+            if (!isSimpleParagraph(p)) {
+              report.skipped.push({ table: ti, row: ri, cell: ci, reason: '单元格段落含复杂内容，未改动' });
+              continue;
+            }
+            const check = charsOf(p).map((c) => c.ch).join('');
+            if (check !== old) {
+              report.skipped.push({ table: ti, row: ri, cell: ci, reason: '单元格段落含非文本 run' });
+              continue;
+            }
+            applyTextToParagraph(p, target, xmlPrefix);
+            report.matched++;
+            report.changed++;
+            report.tableCellsChanged++;
+            cellChanged = true;
+          }
+          void cellChanged;
+        }
+      }
+    }
+
     /* ---- 其余部件字节级原样带回 ---- */
+    if (report.changed === 0 && report.inserted === 0 && report.deleted === 0 && report.tableCellsChanged === 0) {
+      report.message = '无变化';
+      return { bytes: null, report };
+    }
     const outFiles = [];
     for (const name of Object.keys(files)) {
       if (name === 'word/document.xml') continue;
@@ -395,8 +456,32 @@
     });
 
     const bytes = await Zip.write(outFiles);
-    report.message = `改动 ${report.changed} 段，新增 ${report.inserted} 段，删除 ${report.deleted} 段`;
+    report.message = `改动 ${report.changed} 段（含表格单元格 ${report.tableCellsChanged} 处），新增 ${report.inserted} 段，删除 ${report.deleted} 段`;
     return { bytes, report };
+  }
+
+  function normalizeTableRows(table) {
+    if (!table) return null;
+    let rows = Array.isArray(table) ? table : (table.rows || table.cells);
+    if (!Array.isArray(rows)) return null;
+    return rows.map((row) => {
+      if (Array.isArray(row)) return row;
+      if (row && Array.isArray(row.cells)) return row.cells;
+      return null;
+    });
+  }
+
+  function normalizeCellParagraphs(cell) {
+    if (cell == null) return null;
+    if (typeof cell === 'string') return cell.split('\n');
+    if (Array.isArray(cell)) return cell.map((p) => typeof p === 'string' ? p : (p && p.text != null ? String(p.text) : ''));
+    if (typeof cell === 'object') {
+      if (Array.isArray(cell.paragraphs)) {
+        return cell.paragraphs.map((p) => typeof p === 'string' ? p : (p && p.text != null ? String(p.text) : ''));
+      }
+      if (typeof cell.text === 'string') return cell.text.split('\n');
+    }
+    return null;
   }
 
   /* ---------- 应用差分：把新字符贴回原格式 ---------- */

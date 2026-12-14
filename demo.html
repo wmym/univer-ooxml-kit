@@ -53,7 +53,9 @@
   table.grid td.num div{text-align:right}
   .empty{color:#ccc;font-style:italic;padding:40px;text-align:center}
   #pptxView{display:none}
-  .pptx-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:12.5px;color:#888}
+  .pptx-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;font-size:12.5px;color:#888;flex-wrap:wrap}
+  .pptx-toolbar button,.pptx-toolbar select{padding:5px 9px;border:1px solid #d5d5dd;border-radius:6px;background:#fff;font:inherit;font-size:12px;cursor:pointer;color:#333}
+  .sheet-bar{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}
   .pptx-paragraph:focus{box-shadow:0 0 0 2px rgba(66,87,214,.35);border-radius:3px}
 </style>
 </head>
@@ -84,11 +86,29 @@
     <h2>2 · 编辑区</h2>
     <div id="docView"><div id="editor" contenteditable="true"></div></div>
     <div id="sheetView">
+      <div class="sheet-bar">
+        <button id="btnAddSheet" type="button">+ 工作表</button>
+        <button id="btnRenameSheet" type="button">重命名</button>
+        <button id="btnDelSheet" type="button">删除当前表</button>
+      </div>
       <div class="tabs" id="tabs"></div>
       <div id="gridWrap"></div>
     </div>
     <div id="pptxView">
-      <div class="pptx-toolbar">直接点击幻灯片中的文字编辑（占位符/文本框/表格）</div>
+      <div class="pptx-toolbar">
+        <span>点击幻灯片文字编辑</span>
+        <select id="pptxSlideSel"></select>
+        <button type="button" data-pptx-action="duplicate-slide">复制页</button>
+        <button type="button" data-pptx-action="blank-slide">新增空白页</button>
+        <button type="button" data-pptx-action="delete-slide">删除页</button>
+        <button type="button" data-pptx-action="move-slide-up">上移</button>
+        <button type="button" data-pptx-action="move-slide-down">下移</button>
+        <button type="button" data-pptx-action="add-textbox">+ 文本框</button>
+        <button type="button" data-pptx-action="table-add-row">表格+行</button>
+        <button type="button" data-pptx-action="table-del-row">表格-行</button>
+        <button type="button" data-pptx-action="table-add-col">表格+列</button>
+        <button type="button" data-pptx-action="table-del-col">表格-列</button>
+      </div>
       <div id="pptxSlides"></div>
     </div>
     <div id="placeholder" class="empty">载入文件后这里会出现内容</div>
@@ -1798,6 +1818,8 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
       skipped: [],        // 复杂段落但文本有变
       inserted: 0,
       deleted: 0,
+      tables: 0,
+      tableCellsChanged: 0,
       matchRate: 0,
       ok: true,
       message: '',
@@ -1935,7 +1957,66 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
       }
     }
 
+    /* ---- 表格单元格文本（可选 snapshot.tables）---- */
+    const snapTables = Array.isArray(snapshot.tables) ? snapshot.tables : [];
+    const xmlTables = [...body.getElementsByTagNameNS(NS_W, 'tbl')];
+    report.tables = xmlTables.length;
+    for (let ti = 0; ti < Math.min(snapTables.length, xmlTables.length); ti++) {
+      const tbl = xmlTables[ti];
+      const snapTable = snapTables[ti];
+      const snapRows = normalizeTableRows(snapTable);
+      if (!snapRows) continue;
+      const rows = [...tbl.children].filter((c) => c.localName === 'tr');
+      if (rows.length !== snapRows.length) {
+        report.skipped.push({ table: ti, reason: '表格行数与快照不一致，未改动' });
+        continue;
+      }
+      for (let ri = 0; ri < rows.length; ri++) {
+        const cells = [...rows[ri].children].filter((c) => c.localName === 'tc');
+        const snapCells = snapRows[ri];
+        if (!snapCells || cells.length !== snapCells.length) {
+          report.skipped.push({ table: ti, row: ri, reason: '表格列数与快照不一致，未改动' });
+          continue;
+        }
+        for (let ci = 0; ci < cells.length; ci++) {
+          const targetParas = normalizeCellParagraphs(snapCells[ci]);
+          if (!targetParas) continue;
+          const paras = [...cells[ci].children].filter((c) => c.localName === 'p');
+          if (paras.length !== targetParas.length) {
+            report.skipped.push({ table: ti, row: ri, cell: ci, reason: '单元格段落数与快照不一致，未改动' });
+            continue;
+          }
+          let cellChanged = false;
+          for (let pi = 0; pi < paras.length; pi++) {
+            const p = paras[pi];
+            const old = paragraphText(p);
+            const target = targetParas[pi] ?? '';
+            if (old === target) continue;
+            if (!isSimpleParagraph(p)) {
+              report.skipped.push({ table: ti, row: ri, cell: ci, reason: '单元格段落含复杂内容，未改动' });
+              continue;
+            }
+            const check = charsOf(p).map((c) => c.ch).join('');
+            if (check !== old) {
+              report.skipped.push({ table: ti, row: ri, cell: ci, reason: '单元格段落含非文本 run' });
+              continue;
+            }
+            applyTextToParagraph(p, target, xmlPrefix);
+            report.matched++;
+            report.changed++;
+            report.tableCellsChanged++;
+            cellChanged = true;
+          }
+          void cellChanged;
+        }
+      }
+    }
+
     /* ---- 其余部件字节级原样带回 ---- */
+    if (report.changed === 0 && report.inserted === 0 && report.deleted === 0 && report.tableCellsChanged === 0) {
+      report.message = '无变化';
+      return { bytes: null, report };
+    }
     const outFiles = [];
     for (const name of Object.keys(files)) {
       if (name === 'word/document.xml') continue;
@@ -1947,8 +2028,32 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
     });
 
     const bytes = await Zip.write(outFiles);
-    report.message = `改动 ${report.changed} 段，新增 ${report.inserted} 段，删除 ${report.deleted} 段`;
+    report.message = `改动 ${report.changed} 段（含表格单元格 ${report.tableCellsChanged} 处），新增 ${report.inserted} 段，删除 ${report.deleted} 段`;
     return { bytes, report };
+  }
+
+  function normalizeTableRows(table) {
+    if (!table) return null;
+    let rows = Array.isArray(table) ? table : (table.rows || table.cells);
+    if (!Array.isArray(rows)) return null;
+    return rows.map((row) => {
+      if (Array.isArray(row)) return row;
+      if (row && Array.isArray(row.cells)) return row.cells;
+      return null;
+    });
+  }
+
+  function normalizeCellParagraphs(cell) {
+    if (cell == null) return null;
+    if (typeof cell === 'string') return cell.split('\n');
+    if (Array.isArray(cell)) return cell.map((p) => typeof p === 'string' ? p : (p && p.text != null ? String(p.text) : ''));
+    if (typeof cell === 'object') {
+      if (Array.isArray(cell.paragraphs)) {
+        return cell.paragraphs.map((p) => typeof p === 'string' ? p : (p && p.text != null ? String(p.text) : ''));
+      }
+      if (typeof cell.text === 'string') return cell.text.split('\n');
+    }
+    return null;
   }
 
   /* ---------- 应用差分：把新字符贴回原格式 ---------- */
@@ -1990,8 +2095,10 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
  * 保真关键：
  *   1. 字符串一律写 inlineStr，绝不碰 sharedStrings.xml（索引是全表共享的，改错一个全表串位）
  *   2. 样式只改 s 属性指向的索引，styles.xml 里原有条目一个不删
- *   3. 合并单元格 / 条件格式 / 数据验证 / 图表 / 图片锚点 / 透视表全在 sheetData 之外，天然免疫
+ *   3. 合并单元格按 snapshot.merges 更新；条件格式 / 数据验证 / 图表 / 图片锚点 / 透视表
+ *      在 sheetData 之外，天然免疫
  *   4. 写公式就删缓存值 + 置 fullCalcOnLoad，让 Excel 一打开就重算
+ *   5. 支持工作表新增/重命名/删除、合并单元格更新、基础样式与数字格式追加
  *
  * 不支持：行列插入删除。xlsx 没有「行」这个实体，插一行等于后面所有 row 的 r 全 +1
  *        外加所有公式引用重写，成本极高且极易错。检测到就拒绝，让上层降级。
@@ -2111,6 +2218,7 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
       const dim = el1(doc, 'dimension');
       sh.dimension = dim ? dim.getAttribute('ref') : null;
       sh.rows = els(sheetData, 'row').length;
+      sh.merges = els(doc, 'mergeCell').map((m) => m.getAttribute('ref')).filter(Boolean);
     }
 
     return { sheets, sharedStrings, styles, _files: files };
@@ -2164,7 +2272,7 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
    * 已有等价条目就复用，没有就 append —— 原有条目一律不动。
    */
   function createStyleBook(stylesDoc) {
-    if (!stylesDoc) return { resolve: () => 0, added: 0, doc: null };
+    if (!stylesDoc) return { resolve: () => 0, added: 0, numFmtsAdded: 0, doc: null };
 
     const ensured = {};
     const ensureContainer = (name, afterNames) => {
@@ -2234,6 +2342,31 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
     const alignMapH = { 1: 'left', 2: 'center', 3: 'right', 4: 'justify' };
     const alignMapV = { 1: 'top', 2: 'center', 3: 'bottom' };
 
+    let numFmtsAdded = 0;
+
+    function resolveNumFmtId(nf, baseNumFmtId) {
+      if (nf == null) return String(baseNumFmtId || '0');
+      if (typeof nf === 'number' || /^\d+$/.test(String(nf).trim())) return String(parseInt(nf, 10)) || '0';
+      const code = String(nf);
+      const numFmtsEl = ensureContainer('numFmts');
+      for (const item of kids(numFmtsEl)) {
+        if (item.getAttribute('formatCode') === code) return item.getAttribute('numFmtId');
+      }
+      let maxId = 163;
+      for (const item of kids(numFmtsEl)) {
+        const n = parseInt(item.getAttribute('numFmtId') || '0', 10);
+        if (Number.isFinite(n) && n > maxId) maxId = n;
+      }
+      const id = String(maxId + 1);
+      const nfEl = mk(stylesDoc, 'numFmt');
+      nfEl.setAttribute('numFmtId', id);
+      nfEl.setAttribute('formatCode', code);
+      numFmtsEl.appendChild(nfEl);
+      sync(numFmtsEl);
+      numFmtsAdded++;
+      return id;
+    }
+
     function resolve(style, baseXfIndex) {
       if (style == null) return baseXfIndex ?? 0;
       if (typeof style === 'number') return style;
@@ -2247,6 +2380,10 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
       const baseFontId = parseInt(baseXf?.getAttribute('fontId') || '0', 10);
       const baseFillId = parseInt(baseXf?.getAttribute('fillId') || '0', 10);
       const baseBorderId = parseInt(baseXf?.getAttribute('borderId') || '0', 10);
+      const baseNumFmtId = baseXf?.getAttribute('numFmtId') || '0';
+      const nfInput = style.nf !== undefined ? style.nf : (style.numFmt !== undefined ? style.numFmt : style.numberFormat);
+      const numFmtId = nfInput !== undefined ? resolveNumFmtId(nfInput, baseNumFmtId) : baseNumFmtId;
+      const numFmtChanged = nfInput !== undefined && String(numFmtId) !== String(baseNumFmtId || '0');
 
       /* ---- 字体 ---- */
       let fontId = baseFontId;
@@ -2316,6 +2453,7 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
         const xf = list[i];
         if (parseInt(xf.getAttribute('fontId') || '0', 10) !== fontId) continue;
         if (parseInt(xf.getAttribute('fillId') || '0', 10) !== fillId) continue;
+        if (parseInt(xf.getAttribute('numFmtId') || '0', 10) !== parseInt(numFmtId || '0', 10)) continue;
         const al = el1(xf, 'alignment');
         if (hasAlign) {
           if (!al) continue;
@@ -2327,13 +2465,14 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
       }
 
       const xf = mk(stylesDoc, 'xf');
-      xf.setAttribute('numFmtId', baseXf?.getAttribute('numFmtId') || '0');
+      xf.setAttribute('numFmtId', String(numFmtId || '0'));
       xf.setAttribute('fontId', String(fontId));
       xf.setAttribute('fillId', String(fillId));
       xf.setAttribute('borderId', String(baseBorderId));
       xf.setAttribute('xfId', '0');
       if (fontDirty) xf.setAttribute('applyFont', '1');
       if (bg) xf.setAttribute('applyFill', '1');
+      if (numFmtChanged) xf.setAttribute('applyNumberFormat', '1');
       if (hasAlign) {
         xf.setAttribute('applyAlignment', '1');
         const al = mk(stylesDoc, 'alignment');
@@ -2358,22 +2497,181 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
       return 'FF000000';
     }
 
-    let added = 0;
     const origCount = kids(cellXfsEl).length;
     return {
       resolve,
       doc: stylesDoc,
       get added() { return kids(cellXfsEl).length - origCount; },
+      get numFmtsAdded() { return numFmtsAdded; },
     };
   }
 
   /* ================= 写回 ================= */
+  function escXml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function relsPathOfPart(part) {
+    const i = part.lastIndexOf('/');
+    if (i < 0) return `_rels/${part}.rels`;
+    return `${part.slice(0, i)}/_rels/${part.slice(i + 1)}.rels`;
+  }
+
+  function normalizeMergeRef(raw) {
+    const ref = String(raw || '').trim().toUpperCase();
+    if (!ref) return null;
+    if (ref.includes(':')) {
+      const [a, b] = ref.split(':');
+      const A = refToRC(a), B = refToRC(b);
+      if (!A || !B) return null;
+      const r1 = Math.min(A.r, B.r), r2 = Math.max(A.r, B.r);
+      const c1 = Math.min(A.c, B.c), c2 = Math.max(A.c, B.c);
+      if (r1 === r2 && c1 === c2) return rcToRef(r1, c1);
+      return `${rcToRef(r1, c1)}:${rcToRef(r2, c2)}`;
+    }
+    const A = refToRC(ref);
+    return A ? rcToRef(A.r, A.c) : null;
+  }
+
+  function applyMerges(doc, merges) {
+    const refs = [];
+    const seen = new Set();
+    for (const raw of merges || []) {
+      const norm = normalizeMergeRef(raw);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      refs.push(norm);
+    }
+    let mergeEl = el1(doc, 'mergeCells');
+    const existing = mergeEl
+      ? kids(mergeEl).filter((x) => x.localName === 'mergeCell').map((x) => x.getAttribute('ref')).filter(Boolean)
+      : [];
+    if (existing.length === refs.length && existing.every((r, i) => r === refs[i])) return false;
+    if (!refs.length) {
+      if (mergeEl && mergeEl.parentNode) {
+        mergeEl.parentNode.removeChild(mergeEl);
+        return true;
+      }
+      return false;
+    }
+    if (!mergeEl) {
+      mergeEl = mk(doc, 'mergeCells');
+      const sd = el1(doc, 'sheetData');
+      if (sd && sd.parentNode) sd.parentNode.insertBefore(mergeEl, sd.nextSibling);
+      else doc.documentElement.appendChild(mergeEl);
+    }
+    for (const c of [...kids(mergeEl)]) if (c.localName === 'mergeCell') mergeEl.removeChild(c);
+    for (const ref of refs) {
+      const m = mk(doc, 'mergeCell');
+      m.setAttribute('ref', ref);
+      mergeEl.appendChild(m);
+    }
+    mergeEl.setAttribute('count', String(refs.length));
+    return true;
+  }
+
+  function buildWorksheetDoc(snap, styleBook, report) {
+    const doc = new DOMParser().parseFromString(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="${NS}" xmlns:r="${NS_R}"><sheetData/></worksheet>`,
+      'application/xml'
+    );
+    const sheetData = el1(doc, 'sheetData');
+    const cellData = snap.cellData || snap.data || {};
+    const wanted = [];
+    for (const [rStr, cols] of Object.entries(cellData)) {
+      const r = parseInt(rStr, 10);
+      if (!Number.isFinite(r)) continue;
+      for (const [cStr, cell] of Object.entries(cols || {})) {
+        const c = parseInt(cStr, 10);
+        if (!Number.isFinite(c) || !cell) continue;
+        const v = cell.v;
+        const f = cell.f;
+        if ((v == null || v === '') && !f) continue;
+        wanted.push({ r, c, cell });
+      }
+    }
+    wanted.sort((a, b) => a.r - b.r || a.c - b.c);
+    for (const { r, c, cell } of wanted) {
+      const rowEl = ensureRow(doc, sheetData, r);
+      const cEl = mk(doc, 'c');
+      cEl.setAttribute('r', rcToRef(r, c));
+      const style = cell.s ?? cell.style ?? null;
+      const xf = style != null ? styleBook.resolve(style, 0) : 0;
+      cEl.setAttribute('s', String(xf));
+      const formula = cell.f || null;
+      if (formula) report.formulasTouched++;
+      writeCell(doc, cEl, cell.v, formula, styleBook, style, 0, false);
+      insertCellInRow(rowEl, cEl, c);
+    }
+    recomputeDimension(doc, sheetData);
+    if (Array.isArray(snap.merges)) applyMerges(doc, snap.merges);
+    return doc;
+  }
+
+  function ensureCTDoc(files, dec, state) {
+    if (state.doc) return state.doc;
+    if (!files['[Content_Types].xml']) return null;
+    state.doc = new DOMParser().parseFromString(dec.decode(files['[Content_Types].xml']), 'application/xml');
+    return state.doc;
+  }
+
+  function ctAddOverride(state, files, dec, partPath, contentType) {
+    const doc = ensureCTDoc(files, dec, state);
+    if (!doc) return;
+    const abs = '/' + partPath.replace(/^\/+/, '');
+    for (const el of [...doc.documentElement.children]) {
+      if (el.localName === 'Override' && el.getAttribute('PartName') === abs) return;
+    }
+    const frag = new DOMParser().parseFromString(
+      `<Override xmlns="http://schemas.openxmlformats.org/package/2006/content-types" PartName="${escXml(abs)}" ContentType="${escXml(contentType)}"/>`,
+      'application/xml'
+    );
+    doc.documentElement.appendChild(doc.importNode(frag.documentElement, true));
+    state.dirty = true;
+  }
+
+  function ctRemoveOverride(state, files, dec, partPath) {
+    if (!files['[Content_Types].xml']) return;
+    const doc = ensureCTDoc(files, dec, state);
+    if (!doc) return;
+    const abs = '/' + partPath.replace(/^\/+/, '');
+    for (const el of [...doc.documentElement.children]) {
+      if (el.localName === 'Override' && el.getAttribute('PartName') === abs) {
+        doc.documentElement.removeChild(el);
+        state.dirty = true;
+      }
+    }
+  }
+
+  function sanitizeSheetName(raw) {
+    let name = String(raw == null ? '' : raw).replace(/[\[\]:*?\/\\]/g, '_').trim();
+    if (!name) name = 'Sheet';
+    if (name.length > 31) name = name.slice(0, 31);
+    return name;
+  }
+
   async function patchXlsx(originalBytes, workbook, opts = {}) {
     const Zip = getZip();
     const files = await Zip.read(originalBytes);
     const dec = new TextDecoder('utf-8');
     const enc = new TextEncoder();
-    const report = { ok: true, sheets: [], stylesAdded: 0, formulasTouched: 0, message: '' };
+    const report = {
+      ok: true,
+      sheets: [],
+      stylesAdded: 0,
+      numFmtsAdded: 0,
+      formulasTouched: 0,
+      sheetsAdded: 0,
+      sheetsDeleted: 0,
+      sheetsRenamed: 0,
+      mergesUpdated: 0,
+      changedParts: [],
+      skipped: [],
+      message: '',
+    };
+    const markChangedPart = (name) => {
+      if (!report.changedParts.includes(name)) report.changedParts.push(name);
+    };
 
     const parse = (name) => files[name]
       ? new DOMParser().parseFromString(dec.decode(files[name]), 'application/xml')
@@ -2381,9 +2679,13 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
 
     const wbDoc = parse('xl/workbook.xml');
     if (!wbDoc) throw new Error('不是有效的 xlsx');
-    const relDoc = parse('xl/_rels/workbook.xml.rels');
+    const wbRelsPath = 'xl/_rels/workbook.xml.rels';
+    let relDoc = parse(wbRelsPath);
+    if (!relDoc) {
+      relDoc = new DOMParser().parseFromString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="${NS_PR}"></Relationships>`, 'application/xml');
+    }
     const relMap = new Map();
-    if (relDoc) for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
+    for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
       relMap.set(r.getAttribute('Id'), r.getAttribute('Target'));
     }
 
@@ -2396,179 +2698,393 @@ globalThis.MiniDocBridge = { snapshotToHtml };</script>
     const stylesDoc = parse('xl/styles.xml');
     const styleBook = createStyleBook(stylesDoc);
 
-    const sheetNodes = els(wbDoc, 'sheet');
-    const byName = new Map(sheetNodes.map((s, i) => {
-      const rid = s.getAttributeNS(NS_R, 'id') || s.getAttribute('r:id');
-      let target = (relMap.get(rid) || `worksheets/sheet${i + 1}.xml`).replace(/^\//, '').replace(/^xl\//, '');
-      return [s.getAttribute('name'), { node: s, path: 'xl/' + target }];
-    }));
+    const sheetsEl = el1(wbDoc, 'sheets');
+    const sheetNodes = sheetsEl ? kids(sheetsEl).filter((x) => x.localName === 'sheet') : [...els(wbDoc, 'sheet')];
+    let maxSheetId = 0;
+    const existingSheets = sheetNodes.map((node, i) => {
+      const sheetId = parseInt(node.getAttribute('sheetId') || String(i + 1), 10) || (i + 1);
+      if (sheetId > maxSheetId) maxSheetId = sheetId;
+      const rid = node.getAttributeNS(NS_R, 'id') || node.getAttribute('r:id');
+      let target = relMap.get(rid) || `worksheets/sheet${i + 1}.xml`;
+      let norm = target.replace(/^\//, '');
+      if (norm.startsWith('xl/')) norm = norm.slice(3);
+      return {
+        node,
+        name: node.getAttribute('name') || '',
+        sheetId: String(sheetId),
+        state: node.getAttribute('state') || 'visible',
+        rid,
+        path: 'xl/' + norm,
+      };
+    });
 
     const snapSheets = workbook.sheets || {};
-    const snapByKey = new Map();
-    for (const [key, sh] of Object.entries(snapSheets)) {
-      snapByKey.set(sh.name || key, { key, ...sh });
+    const snapEntries = Object.entries(snapSheets).map(([key, sh]) => ({ key, ...(sh || {}) }));
+    const usedSnap = new Set();
+    const deletedExisting = new Set();
+    for (const s of snapEntries) {
+      if (!s.deleted) continue;
+      const ex = existingSheets.find((e) => String(s.key) === String(e.sheetId)
+        || (s.sheetId != null && String(s.sheetId) === String(e.sheetId))
+        || (s.name && s.name === e.name));
+      if (ex) {
+        deletedExisting.add(ex);
+        usedSnap.add(s);
+      }
+    }
+    const existingMatch = new Map();
+    for (const ex of existingSheets) {
+      if (deletedExisting.has(ex)) continue;
+      let snap = snapEntries.find((s) => !s.deleted && !usedSnap.has(s)
+        && (String(s.key) === String(ex.sheetId) || (s.sheetId != null && String(s.sheetId) === String(ex.sheetId))));
+      if (!snap) {
+        snap = snapEntries.find((s) => !s.deleted && !usedSnap.has(s) && s.name && s.name === ex.name);
+      }
+      if (snap) {
+        usedSnap.add(snap);
+        existingMatch.set(ex, snap);
+      }
+    }
+    const newSheetEntries = snapEntries.filter((s) => !s.deleted && !usedSnap.has(s) && (s.new === true || s.name));
+
+    const finalSheetCount = existingSheets.length - deletedExisting.size + newSheetEntries.length;
+    if (finalSheetCount < 1) {
+      report.ok = false;
+      report.message = '至少保留一个工作表';
+      return { bytes: null, report };
     }
 
-    let touched = false;
-    const modifiedDocs = new Map();   // path -> 已被就地修改的 DOM，打包时直接用这份
-
-    for (const [name, info] of byName) {
-      const snap = snapByKey.get(name);
-      if (!snap) continue;
-      const doc = parse(info.path);
-      if (!doc) continue;
-
-      let sheetData = el1(doc, 'sheetData');
-      if (!sheetData) {
-        sheetData = mk(doc, 'sheetData');
-        doc.documentElement.appendChild(sheetData);
+    const allSheetNames = existingSheets.filter((e) => !deletedExisting.has(e)).map((e) => e.name);
+    const uniqueSheetName = (raw, autoSuffix) => {
+      let base = sanitizeSheetName(raw);
+      if (!allSheetNames.some((n) => n.toLowerCase() === base.toLowerCase())) {
+        allSheetNames.push(base);
+        return base;
       }
-
-      const st = { name, modified: 0, added: 0, deleted: 0, skipped: 0 };
-      // 合并区域内的空格子是占位用的，删了会破坏合并结构
-      const mergedRanges = [];
-      for (const mc of els(doc, 'mergeCell')) {
-        const ref = mc.getAttribute('ref') || '';
-        const [a, b] = ref.split(':');
-        const A = refToRC(a), B = refToRC(b || a);
-        if (A && B) mergedRanges.push({ r1: A.r, c1: A.c, r2: B.r, c2: B.c });
-      }
-      const inMerged = (r, c) => mergedRanges.some((m) => r >= m.r1 && r <= m.r2 && c >= m.c1 && c <= m.c2);
-      const cellData = snap.cellData || snap.data || {};
-      const existing = new Map();
-
-      for (const row of [...kids(sheetData)]) {
-        if (row.localName !== 'row') continue;
-        for (const c of kids(row)) {
-          if (c.localName !== 'c') continue;
-          const ref = c.getAttribute('r');
-          if (ref) existing.set(ref, { c, row });
+      if (!autoSuffix) return null;
+      for (let i = 2; i < 1000; i++) {
+        const suffix = ` (${i})`;
+        const candidate = base.slice(0, 31 - suffix.length) + suffix;
+        if (!allSheetNames.some((n) => n.toLowerCase() === candidate.toLowerCase())) {
+          allSheetNames.push(candidate);
+          return candidate;
         }
       }
+      return null;
+    };
 
-      const wanted = new Map();
-      for (const [rStr, cols] of Object.entries(cellData)) {
-        const r = parseInt(rStr, 10);
-        if (!Number.isFinite(r)) continue;
-        for (const [cStr, cell] of Object.entries(cols || {})) {
-          const c = parseInt(cStr, 10);
-          if (!Number.isFinite(c)) continue;
-          if (!cell) continue;
-          const v = cell.v;
-          const f = cell.f;
-          if ((v == null || v === '') && !f) continue;
-          wanted.set(rcToRef(r, c), { cell, r, c });
-        }
+    let wbDirty = false;
+    let relDirty = false;
+    const ctState = { doc: null, dirty: false };
+    const modifiedDocs = new Map();
+    const newFileData = new Map();
+    const deletedFiles = new Set();
+
+    /* ---- 现有工作表：改名 / 单元格 / 合并区域 ---- */
+    const maxRowBySheet = new Map();
+    for (const ex of existingSheets) {
+      if (deletedExisting.has(ex)) {
+        report.sheets.push({ name: ex.name, sheetId: ex.sheetId, modified: 0, added: 0, deleted: 1, skipped: 0, deletedSheet: true });
+        continue;
       }
+      const snap = existingMatch.get(ex) || null;
+      const st = {
+        name: ex.name,
+        sheetId: ex.sheetId,
+        modified: 0,
+        added: 0,
+        deleted: 0,
+        skipped: 0,
+        renamed: false,
+        mergesUpdated: false,
+      };
+      let sheetChanged = false;
 
-      // 修改 / 新增
-      for (const [ref, w] of wanted) {
-        const old = existing.get(ref);
-        const target = w.cell;
-        const val = target.v;
-        const formula = target.f || null;
-        const style = target.s ?? target.style ?? null;
-
-        if (old) {
-          const prev = decodeCell(old.c, sharedStrings);
-          const valProvided = val !== undefined && val !== null;
-          // 只给了公式没给值 → 视为不改结果值，缓存值原样保留
-          const sameVal = valProvided ? (prev.v === val) : true;
-          const sameF = (prev.f || null) === formula;
-          const wantXf = style == null ? null : styleBook.resolve(style, prev.s);
-          const sameStyle = wantXf == null || wantXf === prev.s;
-          if (sameVal && sameF && sameStyle) continue;
-
-          writeCell(doc, old.c, val, formula, styleBook, style, prev.s, !valProvided);
-          if (wantXf != null) old.c.setAttribute('s', String(wantXf));
-          st.modified++;
-          if (formula) report.formulasTouched++;
-          touched = true;
+      if (snap && snap.name && snap.name !== ex.name) {
+        const wantedName = sanitizeSheetName(snap.name);
+        const duplicate = allSheetNames.some((n) => n !== ex.name && n.toLowerCase() === wantedName.toLowerCase());
+        if (wantedName && !duplicate && wantedName.length <= 31) {
+          ex.node.setAttribute('name', wantedName);
+          const oldName = ex.name;
+          ex.name = wantedName;
+          const idx = allSheetNames.indexOf(oldName);
+          if (idx >= 0) allSheetNames[idx] = wantedName;
+          st.name = wantedName;
+          st.renamed = true;
+          report.sheetsRenamed++;
+          wbDirty = true;
         } else {
-          const rowEl = ensureRow(doc, sheetData, w.r);
-          const cEl = mk(doc, 'c');
-          cEl.setAttribute('r', ref);
-          // 样式从同列上方继承，找不到就从同行左侧继承
-          const baseXf = inheritXf(existing, ref, w.r, w.c);
-          const xf = style != null ? styleBook.resolve(style, baseXf) : baseXf;
-          cEl.setAttribute('s', String(xf));
-          writeCell(doc, cEl, val, formula, styleBook, style, baseXf, true);
-          insertCellInRow(rowEl, cEl, w.c);
-          existing.set(ref, { c: cEl, row: rowEl });
-          st.added++;
-          if (formula) report.formulasTouched++;
-          touched = true;
+          st.skipped++;
+          report.skipped.push({ sheet: ex.name, reason: '工作表名称无效或重复: ' + snap.name });
         }
       }
 
-      // 删除：只认显式标记（cell === null 或 { deleted: true }）
-      // 光有 v:null 不算删除 —— Univer 常见 {v:null} 占位，合并单元格里也有空壳，
-      // 拿「空」当「删」会误伤，且读一遍再存一遍就变成有差异了。
-      for (const [ref, old] of existing) {
-        if (wanted.has(ref)) continue;
-        const rc = refToRC(ref);
-        if (!rc) continue;
-        const rowData = cellData[rc.r];
-        if (!rowData || !(rc.c in rowData)) continue;
-        const cell = rowData[rc.c];
-        const explicitDelete = cell === null || (cell && cell.deleted === true);
-        if (!explicitDelete) continue;
-        if (inMerged(rc.r, rc.c)) { st.skipped++; continue; }   // 合并区域内的空壳不能删
-        old.row.removeChild(old.c);
-        if (!kids(old.row).length) old.row.parentNode.removeChild(old.row);
-        existing.delete(ref);
-        st.deleted++;
-        touched = true;
-      }
+      if (snap) {
+        const doc = parse(ex.path);
+        if (doc) {
+          if (snap.merges !== undefined) {
+            if (applyMerges(doc, Array.isArray(snap.merges) ? snap.merges : [])) {
+              st.mergesUpdated = true;
+              report.mergesUpdated++;
+              sheetChanged = true;
+            }
+          }
+          let sheetData = el1(doc, 'sheetData');
+          if (!sheetData) {
+            sheetData = mk(doc, 'sheetData');
+            const mergeEl = el1(doc, 'mergeCells');
+            if (mergeEl && mergeEl.parentNode) mergeEl.parentNode.insertBefore(sheetData, mergeEl);
+            else doc.documentElement.appendChild(sheetData);
+          }
 
-      if (st.modified || st.added || st.deleted) {
-        recomputeDimension(doc, sheetData);
-        modifiedDocs.set(info.path, doc);
+          // 合并区域内的空格子是占位用的，删了会破坏合并结构
+          const mergedRanges = [];
+          for (const mc of els(doc, 'mergeCell')) {
+            const ref = mc.getAttribute('ref') || '';
+            const [a, b] = ref.split(':');
+            const A = refToRC(a), B = refToRC(b || a);
+            if (A && B) mergedRanges.push({ r1: A.r, c1: A.c, r2: B.r, c2: B.c });
+          }
+          const inMerged = (r, c) => mergedRanges.some((m) => r >= m.r1 && r <= m.r2 && c >= m.c1 && c <= m.c2);
+          const cellData = snap.cellData || snap.data || {};
+          const existing = new Map();
+
+          for (const row of [...kids(sheetData)]) {
+            if (row.localName !== 'row') continue;
+            for (const c of kids(row)) {
+              if (c.localName !== 'c') continue;
+              const ref = c.getAttribute('r');
+              if (ref) existing.set(ref, { c, row });
+            }
+          }
+
+          const wanted = new Map();
+          for (const [rStr, cols] of Object.entries(cellData)) {
+            const r = parseInt(rStr, 10);
+            if (!Number.isFinite(r)) continue;
+            for (const [cStr, cell] of Object.entries(cols || {})) {
+              const c = parseInt(cStr, 10);
+              if (!Number.isFinite(c)) continue;
+              if (!cell) continue;
+              const v = cell.v;
+              const f = cell.f;
+              if ((v == null || v === '') && !f) continue;
+              wanted.set(rcToRef(r, c), { cell, r, c });
+            }
+          }
+
+          // 修改 / 新增
+          for (const [ref, w] of wanted) {
+            const old = existing.get(ref);
+            const target = w.cell;
+            const val = target.v;
+            const formula = target.f || null;
+            const style = target.s ?? target.style ?? null;
+
+            if (old) {
+              const prev = decodeCell(old.c, sharedStrings);
+              const valProvided = val !== undefined && val !== null;
+              const sameVal = valProvided ? (prev.v === val) : true;
+              const sameF = (prev.f || null) === formula;
+              const wantXf = style == null ? null : styleBook.resolve(style, prev.s);
+              const sameStyle = wantXf == null || wantXf === prev.s;
+              if (sameVal && sameF && sameStyle) continue;
+
+              writeCell(doc, old.c, val, formula, styleBook, style, prev.s, !valProvided);
+              if (wantXf != null) old.c.setAttribute('s', String(wantXf));
+              st.modified++;
+              if (formula) report.formulasTouched++;
+              sheetChanged = true;
+            } else {
+              const rowEl = ensureRow(doc, sheetData, w.r);
+              const cEl = mk(doc, 'c');
+              cEl.setAttribute('r', ref);
+              const baseXf = inheritXf(existing, ref, w.r, w.c);
+              const xf = style != null ? styleBook.resolve(style, baseXf) : baseXf;
+              cEl.setAttribute('s', String(xf));
+              writeCell(doc, cEl, val, formula, styleBook, style, baseXf, true);
+              insertCellInRow(rowEl, cEl, w.c);
+              existing.set(ref, { c: cEl, row: rowEl });
+              st.added++;
+              if (formula) report.formulasTouched++;
+              sheetChanged = true;
+            }
+          }
+
+          // 删除：只认显式标记（cell === null 或 { deleted: true }）
+          for (const [ref, old] of existing) {
+            if (wanted.has(ref)) continue;
+            const rc = refToRC(ref);
+            if (!rc) continue;
+            const rowData = cellData[rc.r];
+            if (!rowData || !(rc.c in rowData)) continue;
+            const cell = rowData[rc.c];
+            const explicitDelete = cell === null || (cell && cell.deleted === true);
+            if (!explicitDelete) continue;
+            if (inMerged(rc.r, rc.c)) { st.skipped++; continue; }
+            old.row.removeChild(old.c);
+            if (!kids(old.row).length) old.row.parentNode.removeChild(old.row);
+            existing.delete(ref);
+            st.deleted++;
+            sheetChanged = true;
+          }
+
+          if (st.modified || st.added || st.deleted || sheetChanged) {
+            recomputeDimension(doc, sheetData);
+            modifiedDocs.set(ex.path, doc);
+          }
+        }
       }
       report.sheets.push(st);
     }
 
-    if (!touched) {
-      report.message = '无变化';
-      return { bytes: null, report };
+    /* ---- 删除工作表 ---- */
+    for (const ex of deletedExisting) {
+      if (!ex.node.parentNode) continue;
+      ex.node.parentNode.removeChild(ex.node);
+      if (ex.rid) {
+        for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
+          if (r.getAttribute('Id') === ex.rid) {
+            r.parentNode.removeChild(r);
+            relDirty = true;
+          }
+        }
+      }
+      deletedFiles.add(ex.path);
+      deletedFiles.add(relsPathOfPart(ex.path));
+      ctRemoveOverride(ctState, files, dec, ex.path);
+      report.sheetsDeleted++;
+      wbDirty = true;
     }
 
-    /* ---- 写过公式就让 Excel 打开时重算 ---- */
-    let wbDirty = false;
+    /* ---- 新增工作表 ---- */
+    let maxSheetFileNum = 0;
+    for (const name of Object.keys(files)) {
+      const m = /^xl\/worksheets\/sheet(\d+)\.xml$/.exec(name);
+      if (m) maxSheetFileNum = Math.max(maxSheetFileNum, Number(m[1]));
+    }
+    const CT_WORKSHEET = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
+    for (const s of newSheetEntries) {
+      const name = uniqueSheetName(s.name || 'Sheet', true);
+      if (!name) continue;
+      maxSheetId += 1;
+      maxSheetFileNum += 1;
+      const sheetPath = `xl/worksheets/sheet${maxSheetFileNum}.xml`;
+      const sheetId = String(maxSheetId);
+      let maxRid = 0;
+      for (const r of [...relDoc.getElementsByTagNameNS(NS_PR, 'Relationship')]) {
+        const m = /^rId(\d+)$/.exec(r.getAttribute('Id') || '');
+        if (m) maxRid = Math.max(maxRid, Number(m[1]));
+      }
+      const rid = `rId${maxRid + 1}`;
+
+      const sheetDoc = buildWorksheetDoc(s, styleBook, report);
+      newFileData.set(sheetPath, enc.encode(new XMLSerializer().serializeToString(sheetDoc)));
+
+      if (!sheetsEl) {
+        const created = mk(wbDoc, 'sheets');
+        const firstSheet = el1(wbDoc, 'sheets');
+        if (firstSheet) firstSheet.parentNode.insertBefore(created, firstSheet);
+        else wbDoc.documentElement.appendChild(created);
+      }
+      const sheetsContainer = el1(wbDoc, 'sheets') || sheetsEl;
+      const frag = new DOMParser().parseFromString(
+        `<sheet xmlns="${NS}" xmlns:r="${NS_R}" name="${escXml(name)}" sheetId="${sheetId}" state="${escXml(s.state || 'visible')}" r:id="${rid}"/>`,
+        'application/xml'
+      );
+      sheetsContainer.appendChild(wbDoc.importNode(frag.documentElement, true));
+
+      const relFrag = new DOMParser().parseFromString(
+        `<Relationship xmlns="${NS_PR}" Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${maxSheetFileNum}.xml"/>`,
+        'application/xml'
+      );
+      relDoc.documentElement.appendChild(relDoc.importNode(relFrag.documentElement, true));
+
+      ctAddOverride(ctState, files, dec, sheetPath, CT_WORKSHEET);
+      report.sheets.push({ name, sheetId, modified: 0, added: 1, deleted: 0, skipped: 0, newSheet: true });
+      report.sheetsAdded++;
+      wbDirty = true;
+      relDirty = true;
+    }
+
+    /* ---- workbook（重算标记 / 名称 / 表列表）---- */
     if (report.formulasTouched) {
       let calcPr = el1(wbDoc, 'calcPr');
       if (!calcPr) {
         calcPr = wbDoc.createElementNS(NS, 'calcPr');
-        wbDoc.documentElement.appendChild(calcPr);
+        const before = el1(wbDoc, 'definedNames');
+        if (before && before.parentNode) before.parentNode.insertBefore(calcPr, before.nextSibling);
+        else wbDoc.documentElement.appendChild(calcPr);
       }
       calcPr.setAttribute('fullCalcOnLoad', '1');
       wbDirty = true;
     }
+    if (deletedExisting.size) {
+      const views = [...els(wbDoc, 'workbookView')];
+      for (const v of views) {
+        const active = parseInt(v.getAttribute('activeTab') || '0', 10);
+        if (Number.isFinite(active) && active >= finalSheetCount) v.setAttribute('activeTab', '0');
+      }
+    }
 
     report.stylesAdded = styleBook.added;
+    report.numFmtsAdded = styleBook.numFmtsAdded;
 
-    /* ---- 重新打包，只替换被改过的部件 ---- */
-    const changedParts = new Map();
+    const changedPartsMap = new Map();
     if (wbDirty) {
-      changedParts.set('xl/workbook.xml', enc.encode(new XMLSerializer().serializeToString(wbDoc)));
+      changedPartsMap.set('xl/workbook.xml', enc.encode(new XMLSerializer().serializeToString(wbDoc)));
+      markChangedPart('xl/workbook.xml');
     }
-    if (stylesDoc && styleBook.added > 0) {
-      changedParts.set('xl/styles.xml', enc.encode(new XMLSerializer().serializeToString(stylesDoc)));
+    if (relDirty) {
+      changedPartsMap.set(wbRelsPath, enc.encode(new XMLSerializer().serializeToString(relDoc)));
+      markChangedPart(wbRelsPath);
+    }
+    if (ctState.dirty && ctState.doc) {
+      changedPartsMap.set('[Content_Types].xml', enc.encode(new XMLSerializer().serializeToString(ctState.doc)));
+      markChangedPart('[Content_Types].xml');
+    }
+    if (stylesDoc && (styleBook.added > 0 || styleBook.numFmtsAdded > 0)) {
+      changedPartsMap.set('xl/styles.xml', enc.encode(new XMLSerializer().serializeToString(stylesDoc)));
+      markChangedPart('xl/styles.xml');
     }
     for (const [path, doc] of modifiedDocs) {
-      changedParts.set(path, enc.encode(new XMLSerializer().serializeToString(doc)));
+      changedPartsMap.set(path, enc.encode(new XMLSerializer().serializeToString(doc)));
+      markChangedPart(path);
+    }
+    for (const [path, data] of newFileData) {
+      changedPartsMap.set(path, data);
+      markChangedPart(path);
+    }
+
+    if (!changedPartsMap.size) {
+      report.message = '无变化';
+      return { bytes: null, report };
     }
 
     const out = [];
+    const emitted = new Set();
     for (const name of Object.keys(files)) {
-      out.push({ name, data: changedParts.has(name) ? changedParts.get(name) : files[name] });
+      if (deletedFiles.has(name)) continue;
+      emitted.add(name);
+      out.push({ name, data: changedPartsMap.has(name) ? changedPartsMap.get(name) : files[name] });
+    }
+    for (const [name, data] of changedPartsMap) {
+      if (emitted.has(name)) continue;
+      out.push({ name, data });
     }
 
     const bytes = await Zip.write(out);
-    report.message = report.sheets
-      .filter((s) => s.modified || s.added || s.deleted)
-      .map((s) => `${s.name}: 改 ${s.modified} 增 ${s.added} 删 ${s.deleted}`)
-      .join('；') || '无变化';
+    const summary = report.sheets
+      .filter((s) => s.modified || s.added || s.deleted || s.renamed || s.mergesUpdated)
+      .map((s) => {
+        const parts = [];
+        if (s.renamed) parts.push('改名');
+        if (s.modified || s.added || s.deleted) parts.push(`改 ${s.modified} 增 ${s.added} 删 ${s.deleted}`);
+        if (s.mergesUpdated) parts.push('合并区已更新');
+        return `${s.name}: ${parts.join(' ')}`;
+      })
+      .join('；');
+    report.message = summary || '无变化';
     return { bytes, report };
   }
 
@@ -2799,8 +3315,9 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
  *   3. 段落内做字符级 LCS 差分，未改字符保留原 <a:rPr>；
  *   4. 含域/公式等复杂内容的段落若有改动则跳过并写入 report.skipped。
  *
- * 支持：文本框/占位符段落文本、段内混排 run、段落增删、表格单元格文本。
- * 不支持：新增/删除/重排幻灯片、表格行列增删、动画/图表内容编辑。
+ * 支持：文本框/占位符段落文本、段内混排 run、段落增删、表格单元格文本、
+ *       表格行列增删、文本框增删、幻灯片复制（新增）/删除/重排。
+ * 不支持：图片替换、备注读写、动画/图表内容编辑、SmartArt 内容编辑。
  */
 
 (function () {
@@ -3366,13 +3883,12 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
 
   /* ================= 快照与模型编辑 ================= */
   function buildSnapshot(model) {
-    return {
-      width: model.width,
-      height: model.height,
-      slides: model.slides.map((slide) => ({
-        index: slide.index,
-        part: slide.part,
-        shapes: slide.shapes.filter((sh) => sh.editable).map((sh) => {
+    const slides = [];
+    model.slides.forEach((slide, i) => {
+      if (!slide || slide.deleted) return;
+      const entry = {
+        index: slide.part ? (slide.index != null ? slide.index : i) : i,
+        shapes: (slide.shapes || []).filter((sh) => sh.editable).map((sh) => {
           if (sh.kind === 'table') {
             return {
               id: sh.id,
@@ -3392,8 +3908,133 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
             paragraphs: sh.paragraphs.map((p) => p.text ?? ''),
           };
         }),
-      })),
+      };
+      if (slide.part) entry.part = slide.part;
+      else if (slide.duplicateOf) entry.duplicateOf = slide.duplicateOf;
+      else if (slide.newSlide) {
+        entry.newSlide = true;
+        if (slide.layoutPart) entry.layoutPart = slide.layoutPart;
+      }
+      slides.push(entry);
+    });
+    for (const part of (model.deletedSlides || [])) {
+      slides.push({ part, deleted: true });
+    }
+    return {
+      width: model.width,
+      height: model.height,
+      slides,
     };
+  }
+
+  /* ================= 模型级编辑辅助（供宿主 UI 调用） ================= */
+  function reindexSlides(model) {
+    model.slides.forEach((s, i) => { s.index = i; });
+  }
+
+  function duplicateModelSlide(model, index, at) {
+    const src = model.slides[index];
+    if (!src) throw new Error('找不到要复制的幻灯片索引: ' + index);
+    const shapes = (src.shapes || []).map((sh) => JSON.parse(JSON.stringify(sh)));
+    const copy = {
+      part: null,
+      name: (src.name || 'Slide') + ' Copy',
+      shapes,
+      duplicateOf: src.part || src.duplicateOf || null,
+      newSlide: src.part || src.duplicateOf ? false : !!src.newSlide,
+      layoutPart: src.layoutPart || null,
+      index: 0,
+    };
+    if (Array.isArray(src.warnings)) copy.warnings = [...src.warnings];
+    const insertAt = at == null ? index + 1 : Math.max(0, Math.min(at, model.slides.length));
+    model.slides.splice(insertAt, 0, copy);
+    reindexSlides(model);
+    return copy;
+  }
+
+  function deleteModelSlide(model, index) {
+    const slide = model.slides[index];
+    if (!slide) throw new Error('找不到要删除的幻灯片索引: ' + index);
+    if (model.slides.length <= 1) throw new Error('至少保留一张幻灯片');
+    model.slides.splice(index, 1);
+    if (slide.part) {
+      model.deletedSlides = model.deletedSlides || [];
+      if (!model.deletedSlides.includes(slide.part)) model.deletedSlides.push(slide.part);
+    }
+    reindexSlides(model);
+    return slide;
+  }
+
+  function moveModelSlide(model, from, to) {
+    if (!model.slides[from]) throw new Error('找不到要移动的幻灯片索引: ' + from);
+    const target = Math.max(0, Math.min(to, model.slides.length - 1));
+    const [slide] = model.slides.splice(from, 1);
+    model.slides.splice(target, 0, slide);
+    reindexSlides(model);
+    return target;
+  }
+
+  function emptyParagraph() {
+    return { text: '', runs: [{ text: '' }], align: null, level: 0, bullet: false, complex: false };
+  }
+
+  function emptyTableCell(template) {
+    const cell = template ? JSON.parse(JSON.stringify(template)) : { fill: null, colSpan: 1, rowSpan: 1, merged: false };
+    cell.paragraphs = [emptyParagraph()];
+    cell.colSpan = 1;
+    cell.rowSpan = 1;
+    cell.merged = false;
+    return cell;
+  }
+
+  function addTableRow(shape, at) {
+    if (!shape || shape.kind !== 'table') throw new Error('不是表格形状');
+    const rowCount = shape.rows.length;
+    const template = shape.rows[rowCount - 1] || [];
+    const width = shape.colWidths?.length || Math.max(0, ...shape.rows.map((r) => r.length)) || template.length || 1;
+    const newRow = Array.from({ length: width }, (_, c) => emptyTableCell(template[c] || template[template.length - 1] || null));
+    const idx = at == null ? rowCount : Math.max(0, Math.min(at, rowCount));
+    shape.rows.splice(idx, 0, newRow);
+    const h = shape.rowHeights && shape.rowHeights.length ? shape.rowHeights[shape.rowHeights.length - 1] : 0;
+    if (shape.rowHeights) shape.rowHeights.splice(idx, 0, h);
+    return newRow;
+  }
+
+  function deleteTableRow(shape, at) {
+    if (!shape || shape.kind !== 'table') throw new Error('不是表格形状');
+    if (shape.rows.length <= 1) throw new Error('表格至少保留一行');
+    const idx = at == null ? shape.rows.length - 1 : at;
+    if (!shape.rows[idx]) throw new Error('找不到要删除的表格行: ' + idx);
+    shape.rows.splice(idx, 1);
+    if (shape.rowHeights) shape.rowHeights.splice(idx, 1);
+    return idx;
+  }
+
+  function addTableColumn(shape, at) {
+    if (!shape || shape.kind !== 'table') throw new Error('不是表格形状');
+    const cols = shape.colWidths?.length || Math.max(0, ...shape.rows.map((r) => r.length)) || 0;
+    const idx = at == null ? cols : Math.max(0, Math.min(at, cols));
+    shape.rows.forEach((row) => {
+      const tpl = row[row.length - 1] || null;
+      row.splice(idx, 0, emptyTableCell(tpl));
+    });
+    if (shape.colWidths) {
+      const w = shape.colWidths.length ? shape.colWidths[shape.colWidths.length - 1] : 914400;
+      shape.colWidths.splice(idx, 0, w);
+    }
+    return idx;
+  }
+
+  function deleteTableColumn(shape, at) {
+    if (!shape || shape.kind !== 'table') throw new Error('不是表格形状');
+    const cols = shape.colWidths?.length || Math.max(0, ...shape.rows.map((r) => r.length)) || 0;
+    if (cols <= 1) throw new Error('表格至少保留一列');
+    const idx = at == null ? cols - 1 : at;
+    shape.rows.forEach((row) => {
+      if (idx < row.length) row.splice(idx, 1);
+    });
+    if (shape.colWidths) shape.colWidths.splice(idx, 1);
+    return idx;
   }
 
   function applyDomEdits(model, rootEl) {
@@ -3800,12 +4441,17 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
 
   function collectSlideEditable(slideDoc) {
     const spTree = descendants(slideDoc, NS_P, 'spTree')[0];
-    const byId = new Map(); // id -> [{id,name,kind,txBody,rows,order,used}]
+    const byId = new Map();
+    const all = [];
     let nextOrder = 0;
-    function add(entry) {
-      const key = String(entry.id);
-      if (!byId.has(key)) byId.set(key, []);
-      byId.get(key).push(entry);
+    function add(entry, editable) {
+      entry.gone = false;
+      all.push(entry);
+      if (editable) {
+        const key = String(entry.id);
+        if (!byId.has(key)) byId.set(key, []);
+        byId.get(key).push(entry);
+      }
     }
     function walk(container) {
       if (!container) return;
@@ -3817,7 +4463,7 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
           const ident = shapeIdentity(el);
           const txBody = child(el, NS_P, 'txBody');
           const order = nextOrder++;
-          if (txBody) add({ id: ident.id, name: ident.name, kind: 'shape', txBody, order, used: false });
+          add({ id: ident.id, name: ident.name, kind: txBody ? 'shape' : 'other', txBody, order, used: false, el, parent: el.parentNode }, !!txBody);
           continue;
         }
         if (ln === 'graphicFrame') {
@@ -3828,160 +4474,846 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
             const rows = childrenOf(tbl, NS_A, 'tr').map((tr) =>
               childrenOf(tr, NS_A, 'tc').map((tc) => child(tc, NS_A, 'txBody'))
             );
-            add({ id: ident.id, name: ident.name, kind: 'table', rows, order, used: false });
+            add({ id: ident.id, name: ident.name, kind: 'table', rows, order, used: false, el, parent: el.parentNode, tbl, frameEl: el }, true);
+          } else {
+            add({ id: ident.id, name: ident.name, kind: 'other', order, used: false, el, parent: el.parentNode }, false);
           }
           continue;
         }
-        if (ln === 'pic' || ln === 'cxnSp') nextOrder++;
+        if (ln === 'pic' || ln === 'cxnSp') {
+          const ident = shapeIdentity(el);
+          const order = nextOrder++;
+          add({ id: ident.id, name: ident.name, kind: ln === 'pic' ? 'picture' : 'connector', order, used: false, el, parent: el.parentNode }, false);
+        }
       }
     }
     walk(spTree);
-    return byId;
+    return { byId, all };
+  }
+
+  function findAnyShape(all, shSnap) {
+    const id = shSnap.id != null ? String(shSnap.id) : null;
+    const sameKind = (v) => !shSnap.kind || v.kind === shSnap.kind || (shSnap.kind === 'shape' && v.kind === 'other');
+    let found = null;
+    if (shSnap.order != null) {
+      found = all.find((v) => !v.gone && !v.used && v.order === shSnap.order && sameKind(v)
+        && (id == null || String(v.id) === id || !shSnap.id));
+    }
+    if (!found && id != null) {
+      found = all.find((v) => !v.gone && !v.used && String(v.id) === id && sameKind(v));
+    }
+    if (!found && shSnap.name) {
+      found = all.find((v) => !v.gone && !v.used && v.name === shSnap.name && sameKind(v));
+    }
+    if (found) found.used = true;
+    return found;
+  }
+
+  function shapeXmlPrefixes(doc) {
+    return {
+      p: prefixFor(doc, NS_P, 'p'),
+      a: prefixFor(doc, NS_A, 'a'),
+    };
+  }
+
+  function appendParagraphsToTxBody(txBody, paragraphs, baseSize = 1800) {
+    const doc = txBody.ownerDocument;
+    const { a: aPrefix } = shapeXmlPrefixes(doc);
+    const mk = (ns, local) => doc.createElementNS(ns, `${aPrefix}:${local}`);
+    const norm = normalizeParagraphs(paragraphs);
+    const list = norm.length ? norm : [''];
+    for (const rawText of list) {
+      const p = mk(NS_A, 'p');
+      const pPr = mk(NS_A, 'pPr');
+      pPr.setAttribute('indent', '0');
+      pPr.setAttribute('marL', '0');
+      pPr.appendChild(mk(NS_A, 'buNone'));
+      p.appendChild(pPr);
+      const text = String(rawText ?? '');
+      if (text !== '') {
+        const lines = text.split('\n');
+        lines.forEach((line, i) => {
+          if (i > 0) p.appendChild(mk(NS_A, 'br'));
+          if (line === '') return;
+          const r = mk(NS_A, 'r');
+          const rPr = mk(NS_A, 'rPr');
+          rPr.setAttribute('lang', 'en-US');
+          rPr.setAttribute('sz', String(baseSize));
+          rPgPrepare(r, rPr);
+          const t = mk(NS_A, 't');
+          setTextPreserve(t, line);
+          r.appendChild(t);
+          p.appendChild(r);
+        });
+      }
+      const end = mk(NS_A, 'endParaRPr');
+      end.setAttribute('lang', 'en-US');
+      end.setAttribute('sz', String(baseSize));
+      p.appendChild(end);
+      txBody.appendChild(p);
+    }
+
+    function rPgPrepare(r, rPr) {
+      r.appendChild(rPr);
+    }
+  }
+
+  function addTextShapeToSlide(slideDoc, spTree, spec) {
+    const { p: pPrefix, a: aPrefix } = shapeXmlPrefixes(slideDoc);
+    const mk = (ns, prefix, local) => slideDoc.createElementNS(ns, `${prefix}:${local}`);
+    const usedIds = new Set(descendants(slideDoc, NS_P, 'cNvPr').map((c) => c.getAttribute('id')).filter(Boolean));
+    let maxId = 1;
+    for (const id of usedIds) {
+      const n = Number(id);
+      if (Number.isFinite(n) && n > maxId) maxId = n;
+    }
+    let id = spec.id != null ? Number(spec.id) : maxId + 1;
+    if (!Number.isFinite(id) || usedIds.has(String(id))) id = maxId + 1;
+    const name = spec.name || `TextBox ${id}`;
+    const x = Number(spec.x ?? 914400);
+    const y = Number(spec.y ?? 914400);
+    const cx = Number(spec.cx ?? 4572000);
+    const cy = Number(spec.cy ?? 914400);
+
+    const sp = mk(NS_P, pPrefix, 'sp');
+    const nvSpPr = mk(NS_P, pPrefix, 'nvSpPr');
+    const cNvPr = mk(NS_P, pPrefix, 'cNvPr');
+    cNvPr.setAttribute('id', String(id));
+    cNvPr.setAttribute('name', name);
+    nvSpPr.appendChild(cNvPr);
+    const cNvSpPr = mk(NS_P, pPrefix, 'cNvSpPr');
+    cNvSpPr.setAttribute('txBox', '1');
+    nvSpPr.appendChild(cNvSpPr);
+    nvSpPr.appendChild(mk(NS_P, pPrefix, 'nvPr'));
+    sp.appendChild(nvSpPr);
+
+    const spPr = mk(NS_P, pPrefix, 'spPr');
+    const xfrm = mk(NS_A, aPrefix, 'xfrm');
+    const off = mk(NS_A, aPrefix, 'off');
+    off.setAttribute('x', String(Math.round(x)));
+    off.setAttribute('y', String(Math.round(y)));
+    const ext = mk(NS_A, aPrefix, 'ext');
+    ext.setAttribute('cx', String(Math.round(cx)));
+    ext.setAttribute('cy', String(Math.round(cy)));
+    xfrm.appendChild(off);
+    xfrm.appendChild(ext);
+    spPr.appendChild(xfrm);
+    const geom = mk(NS_A, aPrefix, 'prstGeom');
+    geom.setAttribute('prst', 'rect');
+    geom.appendChild(mk(NS_A, aPrefix, 'avLst'));
+    spPr.appendChild(geom);
+    if (spec.fill) {
+      const sf = mk(NS_A, aPrefix, 'solidFill');
+      const color = mk(NS_A, aPrefix, 'srgbClr');
+      color.setAttribute('val', String(spec.fill).replace('#', '').toUpperCase());
+      sf.appendChild(color);
+      spPr.appendChild(sf);
+    } else {
+      spPr.appendChild(mk(NS_A, aPrefix, 'noFill'));
+    }
+    sp.appendChild(spPr);
+
+    const txBody = mk(NS_P, pPrefix, 'txBody');
+    const bodyPr = mk(NS_A, aPrefix, 'bodyPr');
+    bodyPr.setAttribute('wrap', 'square');
+    bodyPr.setAttribute('rtlCol', '0');
+    txBody.appendChild(bodyPr);
+    txBody.appendChild(mk(NS_A, aPrefix, 'lstStyle'));
+    appendParagraphsToTxBody(txBody, spec.paragraphs ?? [], 1800);
+    sp.appendChild(txBody);
+    spTree.appendChild(sp);
+    return { id: String(id), name };
+  }
+
+  function resetTxBodyToEmpty(txBody) {
+    if (!txBody) return;
+    const doc = txBody.ownerDocument;
+    const { a: aPrefix } = shapeXmlPrefixes(doc);
+    const origPs = childrenOf(txBody, NS_A, 'p');
+    const tpl = origPs[0];
+    for (const p of origPs) txBody.removeChild(p);
+    const p = doc.createElementNS(NS_A, `${aPrefix}:p`);
+    const pPr = tpl ? child(tpl, NS_A, 'pPr') : null;
+    if (pPr) p.appendChild(pPr.cloneNode(true));
+    const end = tpl ? child(tpl, NS_A, 'endParaRPr') : null;
+    if (end) p.appendChild(end.cloneNode(true));
+    txBody.appendChild(p);
+  }
+
+  function tableHasMerge(tbl) {
+    for (const tc of descendants(tbl, NS_A, 'tc')) {
+      const tcPr = child(tc, NS_A, 'tcPr');
+      if (!tcPr) continue;
+      for (const name of ['gridSpan', 'rowSpan']) {
+        if (Number(tcPr.getAttribute(name) || '1') > 1) return true;
+      }
+      for (const name of ['hMerge', 'vMerge']) {
+        const v = tcPr.getAttribute(name);
+        if (v === '1' || v === 'true') return true;
+      }
+    }
+    return false;
+  }
+
+  function normalizeCellParagraphs(cellSnap) {
+    if (cellSnap == null) return [];
+    if (typeof cellSnap === 'string') return [cellSnap];
+    if (Array.isArray(cellSnap)) return normalizeParagraphs(cellSnap);
+    if (typeof cellSnap === 'object') {
+      if (cellSnap.paragraphs !== undefined) return normalizeParagraphs(cellSnap.paragraphs);
+      if (cellSnap.text !== undefined) return [String(cellSnap.text)];
+      return [];
+    }
+    return [String(cellSnap)];
+  }
+
+  function stripMergeAttrs(tc) {
+    const tcPr = child(tc, NS_A, 'tcPr');
+    if (!tcPr) return;
+    for (const name of ['gridSpan', 'rowSpan', 'hMerge', 'vMerge']) tcPr.removeAttribute(name);
+  }
+
+  function updateTableFrameSize(frameEl, tbl) {
+    const xfrm = child(frameEl, NS_P, 'xfrm') || child(frameEl, NS_A, 'xfrm');
+    if (!xfrm) return;
+    const ext = child(xfrm, NS_A, 'ext');
+    if (!ext) return;
+    const grid = child(tbl, NS_A, 'tblGrid');
+    const widths = grid ? childrenOf(grid, NS_A, 'gridCol').map((gc) => Number(gc.getAttribute('w')) || 0) : [];
+    const cx = widths.reduce((a, b) => a + b, 0);
+    if (cx > 0) ext.setAttribute('cx', String(cx));
+    const heights = childrenOf(tbl, NS_A, 'tr').map((tr) => Number(tr.getAttribute('h')) || 0);
+    if (heights.length && heights.every((h) => h > 0)) {
+      ext.setAttribute('cy', String(heights.reduce((a, b) => a + b, 0)));
+    }
+  }
+
+  function processTableShape(target, shSnap, ctx, report) {
+    const doc = target.tbl.ownerDocument;
+    const tbl = target.tbl;
+    const aPrefix = shapeXmlPrefixes(doc).a;
+    const rowsSnap = Array.isArray(shSnap.rows) ? shSnap.rows : [];
+    const rowArrs = rowsSnap.map((row) => Array.isArray(row) ? row : (row == null ? [] : [row]));
+    const targetRows = rowArrs.length;
+    const targetCols = Math.max(1, ...rowArrs.map((r) => r.length));
+    if (!rowArrs.length) return false;
+
+    let changed = false;
+    let trs = childrenOf(tbl, NS_A, 'tr');
+    let grid = child(tbl, NS_A, 'tblGrid');
+    let gridCols = grid ? childrenOf(grid, NS_A, 'gridCol') : [];
+    const currentCols = gridCols.length || Math.max(...trs.map((tr) => childrenOf(tr, NS_A, 'tc').length));
+
+    const needStructure = trs.length !== targetRows || currentCols !== targetCols;
+    if (needStructure) {
+      if (tableHasMerge(tbl)) {
+        report.skipped.push({ ...ctx, reason: '表格含合并单元格，跳过行列结构变更，仅按原坐标回写' });
+      } else {
+        // 行增删（按末尾增减，保留模板行格式）
+        if (trs.length < targetRows) {
+          const templateTr = trs[trs.length - 1];
+          if (templateTr) {
+            for (let i = trs.length; i < targetRows; i++) {
+              const clone = templateTr.cloneNode(true);
+              for (const tc of childrenOf(clone, NS_A, 'tc')) {
+                resetTxBodyToEmpty(child(tc, NS_A, 'txBody'));
+                stripMergeAttrs(tc);
+              }
+              tbl.appendChild(clone);
+              report.tableRowsAdded++;
+            }
+            trs = childrenOf(tbl, NS_A, 'tr');
+            changed = true;
+          }
+        } else if (trs.length > targetRows) {
+          while (trs.length > targetRows) {
+            const tr = trs.pop();
+            tbl.removeChild(tr);
+            report.tableRowsDeleted++;
+            changed = true;
+          }
+        }
+
+        // 列增删：同步 tblGrid 与每一行的 tc
+        gridCols = grid ? childrenOf(grid, NS_A, 'gridCol') : [];
+        let colsNow = gridCols.length || (trs[0] ? childrenOf(trs[0], NS_A, 'tc').length : 0);
+        if (!grid) {
+          grid = doc.createElementNS(NS_A, `${aPrefix}:tblGrid`);
+          const firstTr = trs[0];
+          if (firstTr) tbl.insertBefore(grid, firstTr);
+          else tbl.appendChild(grid);
+        }
+        if (colsNow < targetCols) {
+          const existingWidths = gridCols.map((gc) => Number(gc.getAttribute('w')) || 0).filter((w) => w > 0);
+          const totalWidth = existingWidths.reduce((a, b) => a + b, 0);
+          const newColWidth = existingWidths.length
+            ? Math.round(totalWidth / existingWidths.length)
+            : 914400;
+          for (let c = colsNow; c < targetCols; c++) {
+            const gc = doc.createElementNS(NS_A, `${aPrefix}:gridCol`);
+            gc.setAttribute('w', String(newColWidth));
+            grid.appendChild(gc);
+          }
+          for (const tr of trs) {
+            const tcs = childrenOf(tr, NS_A, 'tc');
+            const templateTc = tcs[tcs.length - 1];
+            if (!templateTc) continue;
+            for (let c = tcs.length; c < targetCols; c++) {
+              const clone = templateTc.cloneNode(true);
+              stripMergeAttrs(clone);
+              resetTxBodyToEmpty(child(clone, NS_A, 'txBody'));
+              tr.appendChild(clone);
+            }
+          }
+          report.tableColsAdded += targetCols - colsNow;
+          changed = true;
+        } else if (colsNow > targetCols) {
+          while (gridCols.length > targetCols) {
+            const gc = gridCols.pop();
+            grid.removeChild(gc);
+          }
+          for (const tr of trs) {
+            const tcs = childrenOf(tr, NS_A, 'tc');
+            while (tcs.length > targetCols && tcs.length > 1) {
+              const tc = tcs.pop();
+              tr.removeChild(tc);
+            }
+          }
+          report.tableColsDeleted += colsNow - targetCols;
+          changed = true;
+        }
+        if (gridCols.length !== targetCols) {
+          // grid 原本可能缺失，补齐宽度
+          while (childrenOf(grid, NS_A, 'gridCol').length < targetCols) {
+            const gc = doc.createElementNS(NS_A, `${aPrefix}:gridCol`);
+            gc.setAttribute('w', '914400');
+            grid.appendChild(gc);
+          }
+          while (childrenOf(grid, NS_A, 'gridCol').length > targetCols) {
+            grid.removeChild(childrenOf(grid, NS_A, 'gridCol').pop());
+          }
+        }
+        updateTableFrameSize(target.frameEl, tbl);
+      }
+    }
+
+    // 重新读取实际行列，按目标坐标回写文本
+    trs = childrenOf(tbl, NS_A, 'tr');
+    const rowCount = Math.min(targetRows, trs.length);
+    for (let r = 0; r < rowCount; r++) {
+      const tcs = childrenOf(trs[r], NS_A, 'tc');
+      const colCount = Math.min(targetCols, tcs.length);
+      for (let c = 0; c < colCount; c++) {
+        const txBody = child(tcs[c], NS_A, 'txBody');
+        if (!txBody) continue;
+        const paragraphs = normalizeCellParagraphs(rowArrs[r]?.[c]);
+        const cellCtx = { ...ctx, table: { row: r, col: c } };
+        if (applyParagraphsToTxBody(txBody, paragraphs, cellCtx, report)) changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function processSlideDoc(slideDoc, snap, report, part, opts = {}) {
+    const collected = collectSlideEditable(slideDoc);
+    const spTree = descendants(slideDoc, NS_P, 'spTree')[0];
+    let changed = false;
+    const shapesSnap = Array.isArray(snap?.shapes) ? snap.shapes : [];
+
+    for (const shSnap of shapesSnap) {
+      if (!shSnap || !shSnap.deleted) continue;
+      const entry = findAnyShape(collected.all, shSnap);
+      if (!entry) {
+        report.skipped.push({ part, shapeId: shSnap.id, reason: '找不到要删除的形状' });
+        continue;
+      }
+      if (entry.el && entry.el.parentNode) {
+        entry.el.parentNode.removeChild(entry.el);
+        entry.gone = true;
+        changed = true;
+        report.shapesDeleted++;
+      }
+    }
+
+    const allEntries = [...collected.byId.values()].flat();
+    const pickTarget = (shSnap) => {
+      const candidates = (collected.byId.get(String(shSnap.id)) || []).filter((v) => !v.gone);
+      const sameKind = (v) => !shSnap.kind || v.kind === shSnap.kind;
+      let found = shSnap.order != null ? candidates.find((v) => v.order === shSnap.order && !v.used && sameKind(v)) : null;
+      if (!found) found = candidates.find((v) => !v.used && sameKind(v) && (!shSnap.name || v.name === shSnap.name));
+      if (!found) found = candidates.find((v) => !v.used && sameKind(v));
+      if (!found && shSnap.name) {
+        found = allEntries.find((v) => !v.gone && !v.used && v.name === shSnap.name && sameKind(v));
+      }
+      if (found) found.used = true;
+      return found;
+    };
+
+    for (const shSnap of shapesSnap) {
+      if (!shSnap || shSnap.deleted) continue;
+      const isNewShape = shSnap.new === true || shSnap.isNew === true || shSnap.added === true;
+      if (isNewShape || opts.allNewShapes) {
+        if (!spTree) continue;
+        if ((shSnap.kind || 'shape') === 'shape') {
+          addTextShapeToSlide(slideDoc, spTree, shSnap);
+          changed = true;
+          report.shapesAdded++;
+        } else {
+          report.skipped.push({ part, shapeId: shSnap.id, reason: '仅支持新增文本框形状' });
+        }
+        continue;
+      }
+      const target = pickTarget(shSnap);
+      if (!target) {
+        if (shSnap.id != null || shSnap.name) {
+          report.skipped.push({ part, shapeId: shSnap.id, reason: '找不到对应形状（可能是图片/组合/新增形状）' });
+        }
+        continue;
+      }
+      if (target.kind === 'shape') {
+        report.shapes++;
+        const ctx = { part, shapeId: target.id, shapeName: target.name };
+        if (applyParagraphsToTxBody(target.txBody, normalizeParagraphs(shSnap.paragraphs), ctx, report)) changed = true;
+      } else if (target.kind === 'table') {
+        report.tables++;
+        const ctx = { part, shapeId: target.id };
+        if (processTableShape(target, shSnap, ctx, report)) changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function relativePartTarget(fromPart, toPart) {
+    const fromDir = fromPart.split('/').slice(0, -1);
+    const toSegs = toPart.split('/');
+    let common = 0;
+    while (common < fromDir.length && common < toSegs.length - 1 && fromDir[common] === toSegs[common]) common++;
+    return '../'.repeat(fromDir.length - common) + toSegs.slice(common).join('/');
+  }
+
+  function pickLayoutPart(entry, files, originalSlides) {
+    const candidates = [];
+    if (entry && entry.layoutPart) {
+      let lp = String(entry.layoutPart).replace(/^\/+/, '');
+      if (lp.startsWith('ppt/')) candidates.push(lp);
+      else if (lp.startsWith('slideLayouts/')) candidates.push('ppt/' + lp);
+      else if (lp.startsWith('../slideLayouts/')) candidates.push('ppt/' + lp.slice(3));
+      else candidates.push(lp);
+    }
+    for (const p of originalSlides) {
+      const rels = files[relsPathOf(p)] ? readRels(files, p) : new Map();
+      for (const rel of rels.values()) {
+        if (/\/slideLayout$/i.test(rel.type)) {
+          const target = getRelTarget(rels, p, rel.id);
+          if (target) candidates.push(target);
+        }
+      }
+    }
+    for (const name of Object.keys(files)) {
+      if (/^ppt\/slideLayouts\/[^/]+\.xml$/i.test(name)) candidates.push(name);
+    }
+    for (const c of candidates) if (c && files[c]) return c;
+    return null;
   }
 
   async function patchPptx(originalBytes, snapshot, opts = {}) {
     const Zip = getZip();
     const files = await Zip.read(originalBytes);
     if (!files['ppt/presentation.xml']) throw new Error('不是有效的 pptx：缺少 ppt/presentation.xml');
+    const enc = new TextEncoder();
+    const dec = new TextDecoder('utf-8');
 
     const report = {
       ok: true,
       slides: 0,
       slidesTouched: 0,
+      slidesAdded: 0,
+      slidesDeleted: 0,
+      slidesReordered: false,
       shapes: 0,
+      shapesAdded: 0,
+      shapesDeleted: 0,
       tables: 0,
+      tableRowsAdded: 0,
+      tableRowsDeleted: 0,
+      tableColsAdded: 0,
+      tableColsDeleted: 0,
       paragraphsChanged: 0,
       paragraphsInserted: 0,
       paragraphsDeleted: 0,
       rewritten: 0,
       skipped: [],
       changedParts: [],
+      deletedParts: [],
       message: '',
+    };
+    const changedPartSet = new Set();
+    const markChangedPart = (name) => {
+      if (!changedPartSet.has(name)) { changedPartSet.add(name); report.changedParts.push(name); }
     };
 
     const presDoc = parseXml(files['ppt/presentation.xml']);
+    const presRelsPath = 'ppt/_rels/presentation.xml.rels';
+    let presRelsDoc = files[presRelsPath] ? parseXml(files[presRelsPath]) : null;
     const presRels = readRels(files, 'ppt/presentation.xml');
-    const slidePaths = [];
-    for (const sldId of descendants(presDoc, NS_P, 'sldId')) {
-      const rid = sldId.getAttributeNS(NS_R, 'id') || sldId.getAttribute('r:id');
-      const target = getRelTarget(presRels, 'ppt/presentation.xml', rid);
-      if (target && files[target]) slidePaths.push(target);
+    const sldIdLst = descendants(presDoc, NS_P, 'sldIdLst')[0];
+    const originalSlides = [];
+    const sldIdByPart = new Map();
+    const ridByPart = new Map();
+    if (sldIdLst) {
+      for (const sldId of childrenOf(sldIdLst, NS_P, 'sldId')) {
+        const rid = sldId.getAttributeNS(NS_R, 'id') || sldId.getAttribute('r:id');
+        const target = getRelTarget(presRels, 'ppt/presentation.xml', rid);
+        if (target && files[target]) {
+          originalSlides.push(target);
+          sldIdByPart.set(target, sldId);
+          ridByPart.set(target, rid);
+        }
+      }
     }
-    report.slides = slidePaths.length;
+    const originalSet = new Set(originalSlides);
 
     const slideSnapshots = Array.isArray(snapshot?.slides) ? snapshot.slides : [];
-    const byPart = new Map();
-    for (const s of slideSnapshots) {
-      if (s && s.part) byPart.set(s.part, s);
+    const snapEntries = slideSnapshots.filter(Boolean);
+    const isNewEntry = (s) => !s.part && (s.duplicateOf != null || s.newSlide === true);
+    const partOfSnapEntry = (s) => {
+      if (s.part && originalSet.has(s.part)) return s.part;
+      if (s.part == null && s.index != null && originalSlides[s.index] && originalSet.has(originalSlides[s.index])) return originalSlides[s.index];
+      return null;
+    };
+
+    const deletedParts = new Set();
+    for (const s of snapEntries) {
+      if (!s.deleted) continue;
+      let p = s.part && originalSet.has(s.part) ? s.part : null;
+      if (!p && s.index != null) p = originalSlides[s.index] || null;
+      if (p && originalSet.has(p)) deletedParts.add(p);
     }
 
-    const outFiles = [];
+    const snapByPart = new Map();
+    const mentionedExisting = new Set();
+    const newEntries = [];
+    for (const s of snapEntries) {
+      if (!s || s.deleted) continue;
+      if (isNewEntry(s)) { newEntries.push(s); continue; }
+      const p = partOfSnapEntry(s);
+      if (p && !deletedParts.has(p)) {
+        mentionedExisting.add(p);
+        if (!snapByPart.has(p)) snapByPart.set(p, s);
+      }
+    }
+    const fullCoverage = originalSlides.every((p) => deletedParts.has(p) || mentionedExisting.has(p));
 
-    for (let si = 0; si < slidePaths.length; si++) {
-      const part = slidePaths[si];
-      const snap = byPart.get(part) || slideSnapshots.find((s) => s && s.index === si) || null;
+    let finalPlan = [];
+    if (fullCoverage) {
+      const seen = new Set();
+      for (const s of snapEntries) {
+        if (!s || s.deleted) continue;
+        if (isNewEntry(s)) { finalPlan.push({ type: 'new', entry: s }); continue; }
+        const p = partOfSnapEntry(s);
+        if (p && !deletedParts.has(p) && !seen.has(p)) {
+          seen.add(p);
+          finalPlan.push({ type: 'existing', part: p });
+        }
+      }
+    } else {
+      for (const p of originalSlides) {
+        if (!deletedParts.has(p)) finalPlan.push({ type: 'existing', part: p });
+      }
+      for (const s of newEntries) finalPlan.push({ type: 'new', entry: s });
+    }
+
+    if (!finalPlan.length) {
+      report.ok = false;
+      report.message = '至少保留一张幻灯片';
+      return { bytes: null, report };
+    }
+
+    const finalExistingOrder = finalPlan.filter((x) => x.type === 'existing').map((x) => x.part);
+    const expectedExisting = originalSlides.filter((p) => !deletedParts.has(p));
+    const orderChanged = finalExistingOrder.length !== expectedExisting.length
+      || finalExistingOrder.some((p, i) => p !== expectedExisting[i]);
+    const slideMetaDirty = deletedParts.size > 0 || newEntries.length > 0 || orderChanged;
+    report.slidesReordered = orderChanged;
+
+    /* ---- 现有多张幻灯片文本/表格回写 ---- */
+    const changedSlideData = new Map();
+    for (let si = 0; si < originalSlides.length; si++) {
+      const part = originalSlides[si];
+      if (deletedParts.has(part)) continue;
+      let snap = snapByPart.get(part) || null;
       if (!snap) {
-        const data = files[part];
-        outFiles.push({ name: part, data });
+        snap = snapEntries.find((s) => s && !s.deleted && !isNewEntry(s) && s.part == null && s.index === si) || null;
+      }
+      if (!snap) continue;
+      const slideDoc = parseXml(files[part]);
+      const slideChanged = processSlideDoc(slideDoc, snap, report, part);
+      if (slideChanged) {
+        changedSlideData.set(part, enc.encode(new XMLSerializer().serializeToString(slideDoc)));
+        markChangedPart(part);
+        report.slidesTouched++;
+      }
+    }
+
+    /* ---- 幻灯片新增（复制/空白）与元数据 ---- */
+    const newFileData = new Map();
+    const deletedFileNames = new Set();
+    let maxSlideNum = 0;
+    for (const name of Object.keys(files)) {
+      const m = /^ppt\/slides\/slide(\d+)\.xml$/.exec(name);
+      if (m) maxSlideNum = Math.max(maxSlideNum, Number(m[1]));
+    }
+    const nextSlidePart = () => { maxSlideNum += 1; return `ppt/slides/slide${maxSlideNum}.xml`; };
+
+    let ctDoc = null;
+    let ctDirty = false;
+    const ensureCT = () => {
+      if (!ctDoc) ctDoc = parseXml(files['[Content_Types].xml']);
+      return ctDoc;
+    };
+    const addCTOverride = (partName, contentType) => {
+      const doc = ensureCT();
+      const root = doc.documentElement;
+      const abs = partName.startsWith('/') ? partName : '/' + partName;
+      for (const el of [...root.children]) {
+        if (el.localName === 'Override' && el.getAttribute('PartName') === abs) return;
+      }
+      const o = doc.createElementNS('http://schemas.openxmlformats.org/package/2006/content-types', 'Override');
+      o.setAttribute('PartName', abs);
+      o.setAttribute('ContentType', contentType);
+      root.appendChild(o);
+      ctDirty = true;
+    };
+    const removeCTOverride = (partName) => {
+      if (!files['[Content_Types].xml']) return;
+      const doc = ensureCT();
+      const abs = partName.startsWith('/') ? partName : '/' + partName;
+      for (const el of [...doc.documentElement.children]) {
+        if (el.localName === 'Override' && el.getAttribute('PartName') === abs) {
+          doc.documentElement.removeChild(el);
+          ctDirty = true;
+        }
+      }
+    };
+
+    let presRelsDirty = false;
+    const ensurePresRels = () => {
+      if (!presRelsDoc) {
+        presRelsDoc = parseXml(enc.encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="${NS_PR}"></Relationships>`));
+      }
+      return presRelsDoc;
+    };
+    const nextPresRid = () => {
+      const doc = ensurePresRels();
+      let max = 0;
+      for (const rel of descendants(doc, NS_PR, 'Relationship')) {
+        const m = /^rId(\d+)$/.exec(rel.getAttribute('Id') || '');
+        if (m) max = Math.max(max, Number(m[1]));
+      }
+      return `rId${max + 1}`;
+    };
+    const removePresRel = (rid) => {
+      if (!rid) return;
+      const doc = ensurePresRels();
+      for (const rel of [...descendants(doc, NS_PR, 'Relationship')]) {
+        if (rel.getAttribute('Id') === rid) {
+          rel.parentNode.removeChild(rel);
+          presRelsDirty = true;
+        }
+      }
+    };
+    const addPresRel = (rid, type, target) => {
+      const doc = ensurePresRels();
+      const rel = doc.createElementNS(NS_PR, 'Relationship');
+      rel.setAttribute('Id', rid);
+      rel.setAttribute('Type', type);
+      rel.setAttribute('Target', target);
+      doc.documentElement.appendChild(rel);
+      presRelsDirty = true;
+    };
+
+    let maxSldId = 255;
+    for (const el of descendants(presDoc, NS_P, 'sldId')) {
+      const n = Number(el.getAttribute('id'));
+      if (Number.isFinite(n) && n > maxSldId) maxSldId = n;
+    }
+    const pPrefix = prefixFor(presDoc, NS_P, 'p');
+    const rPrefix = prefixFor(presDoc, NS_R, 'r');
+    const newPlanEls = new Map();
+
+    for (const item of finalPlan) {
+      if (item.type !== 'new') continue;
+      const entry = item.entry;
+      const part = nextSlidePart();
+      const relsPath = relsPathOf(part);
+      let newSlideBytes;
+      let newSlideDoc = null;
+      let newRelsDoc = null;
+      let duplicateSource = null;
+
+      if (entry.duplicateOf != null) {
+        let srcPart = entry.duplicateOf;
+        if (typeof srcPart === 'number') srcPart = originalSlides[srcPart];
+        if (typeof srcPart === 'string') {
+          srcPart = srcPart.replace(/^\/+/, '');
+          if (!files[srcPart]) {
+            const alt = `ppt/${srcPart}`;
+            if (files[alt]) srcPart = alt;
+          }
+        }
+        if (!srcPart || !files[srcPart]) throw new Error('找不到要复制的幻灯片: ' + entry.duplicateOf);
+        duplicateSource = srcPart;
+        const srcRelsPath = relsPathOf(srcPart);
+        if (files[srcRelsPath]) {
+          const relDoc = parseXml(files[srcRelsPath]);
+          for (const rel of [...descendants(relDoc, NS_PR, 'Relationship')]) {
+            const t = rel.getAttribute('Type') || '';
+            if (/\/notesSlide$/i.test(t) || /\/comments$/i.test(t) || /\/slideUpdateInfo$/i.test(t)) {
+              rel.parentNode.removeChild(rel);
+            }
+          }
+          newFileData.set(relsPath, enc.encode(new XMLSerializer().serializeToString(relDoc)));
+        }
+        if (Array.isArray(entry.shapes) && entry.shapes.length) {
+          newSlideDoc = parseXml(files[srcPart]);
+          processSlideDoc(newSlideDoc, entry, report, part);
+          newSlideBytes = enc.encode(new XMLSerializer().serializeToString(newSlideDoc));
+        } else {
+          newSlideBytes = files[srcPart];
+        }
+      } else if (entry.newSlide === true) {
+        const layoutPart = pickLayoutPart(entry, files, originalSlides);
+        if (!layoutPart) throw new Error('找不到可用幻灯片版式，无法新建空白幻灯片');
+        const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>`;
+        newSlideDoc = parseXml(enc.encode(xml));
+        if (Array.isArray(entry.shapes) && entry.shapes.length) {
+          processSlideDoc(newSlideDoc, entry, report, part, { allNewShapes: true });
+        }
+        newSlideBytes = enc.encode(new XMLSerializer().serializeToString(newSlideDoc));
+        const relDoc = parseXml(enc.encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="${NS_PR}"></Relationships>`));
+        const rel = relDoc.createElementNS(NS_PR, 'Relationship');
+        rel.setAttribute('Id', 'rId1');
+        rel.setAttribute('Type', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout');
+        rel.setAttribute('Target', relativePartTarget(part, layoutPart));
+        relDoc.documentElement.appendChild(rel);
+        newFileData.set(relsPath, enc.encode(new XMLSerializer().serializeToString(relDoc)));
+      } else {
         continue;
       }
-      const slideDoc = parseXml(files[part]);
-      const editable = collectSlideEditable(slideDoc);
-      let slideChanged = false;
 
-      const allEntries = [...editable.values()].flat();
-      const pickTarget = (shSnap) => {
-        const candidates = editable.get(String(shSnap.id)) || [];
-        const sameKind = (v) => !shSnap.kind || v.kind === shSnap.kind;
-        let found = shSnap.order != null ? candidates.find((v) => v.order === shSnap.order && !v.used && sameKind(v)) : null;
-        if (!found) found = candidates.find((v) => !v.used && sameKind(v) && (!shSnap.name || v.name === shSnap.name));
-        if (!found) found = candidates.find((v) => !v.used && sameKind(v));
-        if (!found && shSnap.name) {
-          found = allEntries.find((v) => !v.used && v.name === shSnap.name && sameKind(v));
-        }
-        if (found) found.used = true;
-        return found;
-      };
+      newFileData.set(part, newSlideBytes);
+      addCTOverride(part, 'application/vnd.openxmlformats-officedocument.presentationml.slide+xml');
+      const rid = nextPresRid();
+      addPresRel(rid, 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide', relativePartTarget('ppt/presentation.xml', part));
+      const sldEl = presDoc.createElementNS(NS_P, `${pPrefix}:sldId`);
+      maxSldId += 1;
+      sldEl.setAttribute('id', String(maxSldId));
+      sldEl.setAttributeNS(NS_R, `${rPrefix}:id`, rid);
+      newPlanEls.set(entry, sldEl);
+      markChangedPart(part);
+      report.slidesAdded++;
+    }
 
-      for (const shSnap of (snap.shapes || [])) {
-        if (!shSnap) continue;
-        const target = pickTarget(shSnap);
-        if (!target) {
-          if (shSnap.id != null || shSnap.name) {
-            report.skipped.push({ part, shapeId: shSnap.id, reason: '找不到对应形状（可能是图片/组合/新增形状）' });
-          }
-          continue;
-        }
-
-        if (target.kind === 'shape') {
-          report.shapes++;
-          const ctx = { part, shapeId: target.id, shapeName: target.name };
-          const changed = applyParagraphsToTxBody(target.txBody, normalizeParagraphs(shSnap.paragraphs), ctx, report);
-          if (changed) slideChanged = true;
-        } else if (target.kind === 'table') {
-          report.tables++;
-          const rowsSnap = Array.isArray(shSnap.rows) ? shSnap.rows : [];
-          if (rowsSnap.length !== target.rows.length) {
-            report.skipped.push({ part, shapeId: target.id, reason: '不支持表格行数变更，仅按原行列坐标回写' });
-          }
-          const rowCount = Math.min(rowsSnap.length, target.rows.length);
-          for (let r = 0; r < rowCount; r++) {
-            const rowSnap = Array.isArray(rowsSnap[r]) ? rowsSnap[r] : [];
-            if (rowSnap.length !== target.rows[r].length) {
-              report.skipped.push({ part, shapeId: target.id, row: r, reason: '不支持表格列数变更，仅按原坐标回写' });
-            }
-            const colCount = Math.min(rowSnap.length, target.rows[r].length);
-            for (let c = 0; c < colCount; c++) {
-              const txBody = target.rows[r][c];
-              if (!txBody) continue;
-              const cellSnap = rowSnap[c];
-              let paragraphs;
-              if (cellSnap == null) paragraphs = [];
-              else if (typeof cellSnap === 'string') paragraphs = [cellSnap];
-              else if (Array.isArray(cellSnap)) paragraphs = normalizeParagraphs(cellSnap);
-              else if (typeof cellSnap === 'object') {
-                paragraphs = cellSnap.paragraphs !== undefined
-                  ? normalizeParagraphs(cellSnap.paragraphs)
-                  : (cellSnap.text !== undefined ? [String(cellSnap.text)] : []);
-              } else paragraphs = [String(cellSnap)];
-              const ctx = { part, shapeId: target.id, table: { row: r, col: c } };
-              const changed = applyParagraphsToTxBody(txBody, paragraphs, ctx, report);
-              if (changed) slideChanged = true;
-            }
-          }
+    /* ---- 幻灯片删除 ---- */
+    if (deletedParts.size) {
+      const referencedByRemaining = new Set();
+      for (const p of originalSlides) {
+        if (deletedParts.has(p)) continue;
+        const rp = relsPathOf(p);
+        if (!files[rp]) continue;
+        const rels = readRels(files, p);
+        for (const rel of rels.values()) {
+          if (rel.targetMode === 'External') continue;
+          const t = getRelTarget(rels, p, rel.id);
+          if (t) referencedByRemaining.add(t);
         }
       }
-
-      if (slideChanged) {
-        const serialized = new XMLSerializer().serializeToString(slideDoc);
-        const enc = new TextEncoder();
-        outFiles.push({ name: part, data: enc.encode(serialized) });
-        report.changedParts.push(part);
-        report.slidesTouched++;
-      } else {
-        outFiles.push({ name: part, data: files[part] });
+      for (const part of deletedParts) {
+        const rid = ridByPart.get(part);
+        removePresRel(rid);
+        const relsPath = relsPathOf(part);
+        const rels = files[relsPath] ? readRels(files, part) : new Map();
+        const notesTargets = [];
+        for (const rel of rels.values()) {
+          if (/\/notesSlide$/i.test(rel.type) && rel.targetMode !== 'External') {
+            const t = getRelTarget(rels, part, rel.id);
+            if (t && files[t] && !referencedByRemaining.has(t)) notesTargets.push(t);
+          }
+        }
+        deletedFileNames.add(part);
+        deletedFileNames.add(relsPath);
+        removeCTOverride(part);
+        for (const notes of notesTargets) {
+          deletedFileNames.add(notes);
+          deletedFileNames.add(relsPathOf(notes));
+          removeCTOverride(notes);
+        }
+        report.deletedParts.push(part);
+        report.slidesDeleted++;
       }
     }
 
-    // 原样带回不在 slide 列表中的其余部件，保持原有顺序
-    const slideSet = new Set(outFiles.map((f) => f.name));
-    const full = [];
-    for (const name of Object.keys(files)) {
-      if (slideSet.has(name)) {
-        full.push(outFiles.find((f) => f.name === name));
-      } else {
-        full.push({ name, data: files[name] });
+    /* ---- 重建 sldId 顺序 ---- */
+    if (slideMetaDirty) {
+      if (!sldIdLst) {
+        const lst = presDoc.createElementNS(NS_P, `${pPrefix}:sldIdLst`);
+        presDoc.documentElement.appendChild(lst);
       }
+      const lst = descendants(presDoc, NS_P, 'sldIdLst')[0];
+      for (const old of [...lst.children]) lst.removeChild(old);
+      for (const item of finalPlan) {
+        let el = null;
+        if (item.type === 'existing') el = sldIdByPart.get(item.part);
+        else el = newPlanEls.get(item.entry);
+        if (el) lst.appendChild(el);
+      }
+      markChangedPart('ppt/presentation.xml');
     }
+    if (presRelsDirty && presRelsDoc) markChangedPart(presRelsPath);
+    if (ctDirty && ctDoc) markChangedPart('[Content_Types].xml');
 
+    report.slides = finalPlan.length;
     if (!report.changedParts.length) {
       report.message = '没有检测到改动';
       return { bytes: null, report };
     }
 
-    const bytes = await Zip.write(full);
-    report.message = `改动 ${report.changedParts.length} 页，文本段修改 ${report.paragraphsChanged}、新增 ${report.paragraphsInserted}、删除 ${report.paragraphsDeleted}`;
-    if (report.skipped.length) report.message += `，跳过 ${report.skipped.length} 处`;
+    const replaceMap = new Map();
+    for (const [p, data] of changedSlideData) replaceMap.set(p, data);
+    for (const [p, data] of newFileData) replaceMap.set(p, data);
+    if (slideMetaDirty) {
+      replaceMap.set('ppt/presentation.xml', enc.encode(new XMLSerializer().serializeToString(presDoc)));
+      if (presRelsDirty && presRelsDoc) replaceMap.set(presRelsPath, enc.encode(new XMLSerializer().serializeToString(presRelsDoc)));
+      if (ctDirty && ctDoc) replaceMap.set('[Content_Types].xml', enc.encode(new XMLSerializer().serializeToString(ctDoc)));
+    }
+
+    const out = [];
+    const emitted = new Set();
+    for (const name of Object.keys(files)) {
+      if (deletedFileNames.has(name)) continue;
+      emitted.add(name);
+      out.push({ name, data: replaceMap.has(name) ? replaceMap.get(name) : files[name] });
+    }
+    for (const [name, data] of replaceMap) {
+      if (emitted.has(name)) continue;
+      out.push({ name, data });
+    }
+    const bytes = await Zip.write(out);
+    const bits = [];
+    if (report.slidesAdded) bits.push(`新增 ${report.slidesAdded} 页`);
+    if (report.slidesDeleted) bits.push(`删除 ${report.slidesDeleted} 页`);
+    if (report.slidesReordered) bits.push('重排幻灯片');
+    if (report.changedParts.some((p) => p.startsWith('ppt/slides/'))) {
+      bits.push(`文本段修改 ${report.paragraphsChanged}、新增 ${report.paragraphsInserted}、删除 ${report.paragraphsDeleted}`);
+    }
+    if (report.shapesAdded) bits.push(`新增文本框 ${report.shapesAdded} 个`);
+    if (report.shapesDeleted) bits.push(`删除形状 ${report.shapesDeleted} 个`);
+    if (report.tableRowsAdded || report.tableRowsDeleted || report.tableColsAdded || report.tableColsDeleted) {
+      bits.push(`表格 +${report.tableRowsAdded}行/-${report.tableRowsDeleted}行/+${report.tableColsAdded}列/-${report.tableColsDeleted}列`);
+    }
+    report.message = (bits.join('，') || `改动 ${report.changedParts.length} 个部件`)
+      + (report.skipped.length ? `，跳过 ${report.skipped.length} 处` : '');
     return { bytes, report };
   }
 
@@ -3991,6 +5323,13 @@ ${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" Co
     renderPptxHtml,
     buildSnapshot,
     applyDomEdits,
+    duplicateModelSlide,
+    deleteModelSlide,
+    moveModelSlide,
+    addTableRow,
+    deleteTableRow,
+    addTableColumn,
+    deleteTableColumn,
     _readParagraph: readParagraph,
   };
 
@@ -4038,15 +5377,15 @@ async function loadFile(file) {
       var s = r.stats || {};
       log('<span class="k">docx 解析成功</span> 段落 ' + (s.paragraphs != null ? s.paragraphs : '?') + ' · 图片 ' + (s.images || 0) + ' · 表格 ' + (s.tables || 0));
       (r.warnings || []).forEach(function (w) { log('<span class="w">⚠ ' + w + '</span>'); });
-      $('hint').textContent = '改完点「保存到原文件」——页眉页脚、图片、表格、样式索引都不会动。';
+      $('hint').textContent = '改完点「保存到原文件」——正文段落与表格单元格都可直接编辑，页眉页脚、图片、样式索引都不会动。';
     } else if (name.endsWith('.pptx')) {
       currentType = 'pptx';
       pptxModel = await MiniPptx.readPptx(originalBytes);
-      $('pptxSlides').innerHTML = MiniPptx.renderPptxHtml(pptxModel, { editable: true, width: 760 });
+      renderPptxDemo();
       show('pptx');
       var ps = pptxModel.stats || {};
       log('<span class="k">pptx 解析成功</span> 幻灯片 ' + ps.slides + ' · 文本框 ' + ps.shapes + ' · 表格 ' + ps.tables + ' · 段落 ' + ps.paragraphs);
-      $('hint').textContent = '直接改幻灯片里的文字。仅修改过的 slide XML 会被重写，母版/主题/图片/备注等部件原样保留。';
+      $('hint').textContent = '直接改幻灯片文字或使用上方工具复制/新增/删除/重排页面、增删文本框和表格行列。仅修改过的 slide XML 会被重写，母版/主题/图片/备注等部件原样保留。';
     } else {
       currentType = 'xlsx';
       book = await MiniXlsx.readXlsx(originalBytes);
@@ -4056,7 +5395,7 @@ async function loadFile(file) {
       show('xlsx');
       log('<span class="k">xlsx 解析成功</span> ' + book.sheets.length + ' 张表 · 共 ' +
           book.sheets.reduce(function (a, x) { return a + x.cells.size; }, 0) + ' 个单元格');
-      $('hint').textContent = '直接改格子。公式格显示的是缓存值，改了会和原公式冲突，建议只往空单元格加内容。';
+      $('hint').textContent = '直接改格子，支持上方工作表重命名/新增/删除；合并区域的空格子受保护，公式格建议只往空单元格加内容。';
     }
     $('btnPatch').disabled = false;
     $('btnExport').disabled = currentType !== 'docx';
@@ -4070,12 +5409,73 @@ function renderTabs() {
   var tabs = $('tabs');
   tabs.innerHTML = '';
   book.sheets.forEach(function (sh, i) {
+    if (sh.deleted) return;
     var b = document.createElement('div');
     b.className = 'tab' + (i === activeSheet ? ' on' : '');
     b.textContent = sh.name;
     b.onclick = function () { activeSheet = i; renderTabs(); renderGrid(); };
     tabs.appendChild(b);
   });
+}
+
+function renderPptxDemo() {
+  var sel = $('pptxSlideSel');
+  if (pptxModel && pptxModel.slides) {
+    sel.innerHTML = pptxModel.slides.map(function (s, i) {
+      var title = '';
+      (s.shapes || []).forEach(function (sh) {
+        if (!title && sh.paragraphs && sh.paragraphs[0] && sh.paragraphs[0].text) title = sh.paragraphs[0].text;
+      });
+      return '<option value="' + i + '">' + (i + 1) + '. ' + escapeHtml((title || '幻灯片 ' + (i + 1)).slice(0, 24)) + '</option>';
+    }).join('');
+  }
+  $('pptxSlides').innerHTML = MiniPptx.renderPptxHtml(pptxModel, { editable: true, width: 760 });
+}
+
+function pptxActiveIndex() {
+  var idx = parseInt($('pptxSlideSel').value, 10);
+  if (!isFinite(idx) || idx < 0 || idx >= pptxModel.slides.length) idx = 0;
+  return idx;
+}
+
+function pptxAction(action) {
+  if (!pptxModel) return;
+  try {
+    MiniPptx.applyDomEdits(pptxModel, $('pptxView'));
+    var idx = pptxActiveIndex();
+    var slide = pptxModel.slides[idx];
+    var tableOf = function (sl) {
+      for (var i = 0; i < (sl.shapes || []).length; i++) if (sl.shapes[i].kind === 'table') return sl.shapes[i];
+      throw new Error('当前页没有表格');
+    };
+    var nextSel = null;
+    if (action === 'duplicate-slide') { MiniPptx.duplicateModelSlide(pptxModel, idx); nextSel = idx + 1; }
+    else if (action === 'blank-slide') {
+      pptxModel.slides.push({ newSlide: true, shapes: [], layoutPart: pptxModel.slides[0] && pptxModel.slides[0].layoutPart || null, index: pptxModel.slides.length });
+      nextSel = pptxModel.slides.length - 1;
+    }
+    else if (action === 'delete-slide') { MiniPptx.deleteModelSlide(pptxModel, idx); nextSel = Math.max(0, Math.min(idx, pptxModel.slides.length - 1)); }
+    else if (action === 'move-slide-up') { MiniPptx.moveModelSlide(pptxModel, idx, idx - 1); nextSel = Math.max(0, idx - 1); }
+    else if (action === 'move-slide-down') { MiniPptx.moveModelSlide(pptxModel, idx, idx + 1); nextSel = Math.min(pptxModel.slides.length - 1, idx + 1); }
+    else if (action === 'add-textbox') {
+      var text = '新增文本框';
+      slide.shapes.push({
+        id: 'new-' + Date.now(), name: 'Text Box', kind: 'shape', editable: true,
+        x: 914400, y: 3000000, cx: 3500000, cy: 600000,
+        paragraphs: [{ text: text, runs: [{ text: text }], align: null, level: 0, bullet: false, complex: false }],
+        new: true
+      });
+    }
+    else if (action === 'table-add-row') MiniPptx.addTableRow(tableOf(slide));
+    else if (action === 'table-del-row') MiniPptx.deleteTableRow(tableOf(slide));
+    else if (action === 'table-add-col') MiniPptx.addTableColumn(tableOf(slide));
+    else if (action === 'table-del-col') MiniPptx.deleteTableColumn(tableOf(slide));
+    renderPptxDemo();
+    if (nextSel != null) $('pptxSlideSel').value = String(nextSel);
+    log('<span class="k">幻灯片操作</span> ' + action + ' · 当前 ' + pptxModel.slides.length + ' 页');
+  } catch (e) {
+    log('<span class="e">操作失败: ' + e.message + '</span>');
+  }
 }
 
 function cellAt(sh, r, c) {
@@ -4085,6 +5485,7 @@ function cellAt(sh, r, c) {
 
 function renderGrid() {
   var sh = book.sheets[activeSheet];
+  if (!sh || sh.deleted) return;
   var maxR = 0, maxC = 0;
   sh.cells.forEach(function (cell, ref) {
     var rc = MiniXlsx.refToRC(ref);
@@ -4148,7 +5549,14 @@ function buildXlsxSnapshot() {
 
   var out = { sheets: {} };
   book.sheets.forEach(function (s, idx) {
-    if (idx === activeSheet) { out.sheets[s.sheetId] = { name: s.name, cellData: cellData }; return; }
+    if (s.deleted) { out.sheets[s.sheetId] = { name: s.name, deleted: true }; return; }
+    var merges = s.merges && s.merges.length ? { merges: s.merges } : {};
+    if (idx === activeSheet) {
+      var entry = Object.assign({ name: s.name, cellData: cellData }, merges);
+      if (s.isNew) entry.new = true;
+      out.sheets[s.sheetId] = entry;
+      return;
+    }
     var cd = {};
     s.cells.forEach(function (cl, ref) {
       var rc = MiniXlsx.refToRC(ref);
@@ -4157,7 +5565,9 @@ function buildXlsxSnapshot() {
       if (cl.f) cd[rc.r][rc.c].f = cl.f;
       if (cl.s) cd[rc.r][rc.c].s = cl.s;
     });
-    out.sheets[s.sheetId] = { name: s.name, cellData: cd };
+    var entry2 = Object.assign({ name: s.name, cellData: cd }, merges);
+    if (s.isNew) entry2.new = true;
+    out.sheets[s.sheetId] = entry2;
   });
   return out;
 }
@@ -4179,7 +5589,39 @@ function buildDocSnapshot() {
     }
   };
   walk(editor);
-  return { body: { dataStream: blocks.map(function (t) { return t + '\r'; }).join(''), textRuns: [], paragraphs: [] } };
+  var tables = [];
+  var tbls = editor.querySelectorAll('table');
+  for (var ti = 0; ti < tbls.length; ti++) {
+    var rows = [];
+    var trs = [];
+    for (var tc0 = 0; tc0 < tbls[ti].children.length; tc0++) {
+      var tchild = tbls[ti].children[tc0];
+      if (tchild.tagName === 'TR') trs.push(tchild);
+      else if (tchild.tagName === 'THEAD' || tchild.tagName === 'TBODY' || tchild.tagName === 'TFOOT') {
+        for (var tc1 = 0; tc1 < tchild.children.length; tc1++) {
+          if (tchild.children[tc1].tagName === 'TR') trs.push(tchild.children[tc1]);
+        }
+      }
+    }
+    for (var ri = 0; ri < trs.length; ri++) {
+      var cells = [];
+      var tcs = trs[ri].children;
+      for (var ci = 0; ci < tcs.length; ci++) {
+        if (tcs[ci].tagName !== 'TD' && tcs[ci].tagName !== 'TH') continue;
+        var paras = [''];
+        (function walkCell(n) {
+          if (n.nodeType === 3) { paras[paras.length - 1] += (n.nodeValue || '').replace(/\u00a0/g, ' '); return; }
+          if (n.nodeType !== 1) return;
+          if (n.tagName === 'BR') { paras.push(''); return; }
+          for (var k = 0; k < n.childNodes.length; k++) walkCell(n.childNodes[k]);
+        })(tcs[ci]);
+        cells.push({ paragraphs: paras });
+      }
+      rows.push({ cells: cells });
+    }
+    tables.push({ rows: rows });
+  }
+  return { body: { dataStream: blocks.map(function (t) { return t + '\r'; }).join(''), textRuns: [], paragraphs: [] }, tables: tables };
 }
 
 function download(bytes, name) {
@@ -4261,6 +5703,48 @@ fileInput.addEventListener('change', function (e) { if (e.target.files[0]) loadF
 ['dragenter', 'dragover'].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
 ['dragleave', 'drop'].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
 drop.addEventListener('drop', function (e) { if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]); });
+
+$('pptxView').querySelectorAll('[data-pptx-action]').forEach(function (btn) {
+  btn.addEventListener('click', function () { pptxAction(btn.getAttribute('data-pptx-action')); });
+});
+
+$('btnAddSheet').addEventListener('click', function () {
+  if (!book) return;
+  var names = {};
+  book.sheets.forEach(function (s) { names[s.name] = true; });
+  var n = book.sheets.length + 1;
+  var name = 'Sheet' + n;
+  while (names[name]) name = 'Sheet' + (++n);
+  var id = 'new_' + Date.now() + '_' + n;
+  book.sheets.push({ sheetId: id, name: name, cells: new Map(), merges: [], isNew: true });
+  activeSheet = book.sheets.length - 1;
+  renderTabs(); renderGrid();
+  log('<span class="k">新增工作表</span> ' + name);
+});
+
+$('btnRenameSheet').addEventListener('click', function () {
+  if (!book) return;
+  var sh = book.sheets[activeSheet];
+  if (!sh) return;
+  var next = typeof prompt === 'function' ? prompt('工作表名称', sh.name) : null;
+  if (!next || !next.trim() || next.trim() === sh.name) return;
+  sh.name = next.trim();
+  renderTabs(); renderGrid();
+  log('<span class="k">重命名工作表</span> ' + sh.name);
+});
+
+$('btnDelSheet').addEventListener('click', function () {
+  if (!book) return;
+  var alive = book.sheets.filter(function (s) { return !s.deleted; }).length;
+  if (alive <= 1) { log('<span class="w">至少保留一张工作表</span>'); return; }
+  var sh = book.sheets[activeSheet];
+  if (!sh) return;
+  sh.deleted = true;
+  var nextIdx = book.sheets.findIndex(function (s) { return !s.deleted; });
+  activeSheet = nextIdx < 0 ? 0 : nextIdx;
+  renderTabs(); renderGrid();
+  log('<span class="k">删除工作表</span> ' + sh.name);
+});
 </script>
 </body>
 </html>

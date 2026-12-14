@@ -111,14 +111,19 @@ try {
     if (!h2) throw new Error('DOCX heading not found in embed preview');
     h2.textContent = '二级标题（Embed 编辑）';
     h2.dispatchEvent(new Event('input', { bubbles: true }));
+    const cell = doc.querySelector('table td');
+    if (!cell) throw new Error('DOCX table cell not found in embed preview');
+    cell.textContent = 'Embed 表格单元格';
+    cell.dispatchEvent(new Event('input', { bubbles: true }));
   });
   const docxOut = await savePatched(page, 'word_real_patched.docx');
   const docxImported = await core.Docx.import(new Uint8Array(fs.readFileSync(docxOut)));
   assert(docxImported.html.includes('二级标题（Embed 编辑）'), 'DOCX re-open contains edited heading');
+  assert(docxImported.html.includes('Embed 表格单元格'), 'DOCX re-open contains edited table cell');
   assert(docxImported.html.includes('<strong>加粗文字</strong>'), 'DOCX bold run preserved');
   assert(docxImported.html.includes('<em>和斜体</em>'), 'DOCX italic run preserved');
   assert(docxImported.html.includes('color:#1155CC'), 'DOCX color run preserved');
-  console.log('✓ vanilla embed DOCX：预览 / 编辑 / 保存回写 / 重开通过');
+  console.log('✓ vanilla embed DOCX：预览 / 正文与表格编辑 / 保存回写 / 重开通过');
 
   /* ---------------- XLSX: preview -> edit cell -> save hook -> re-open ---------------- */
   await page.click('[data-sample="book_real.xlsx"]');
@@ -137,14 +142,25 @@ try {
     return info;
   });
   assert(xlsxCell, 'found an editable XLSX cell');
+  await page.click('[data-xlsx-action="add-sheet"]');
+  await page.waitForFunction(() => document.querySelectorAll('.ooxml-embed-tab').length === 3, null, { timeout: 10000 });
+  page.once('dialog', (dialog) => dialog.accept('汇总表'));
+  await page.click('[data-xlsx-action="rename-sheet"]');
+  await page.waitForFunction(
+    () => [...document.querySelectorAll('.ooxml-embed-tab')].some((el) => el.textContent === '汇总表'),
+    null,
+    { timeout: 10000 }
+  );
   const xlsxOut = await savePatched(page, 'book_real_patched.xlsx');
   const workbook = await MiniXlsx.readXlsx(new Uint8Array(fs.readFileSync(xlsxOut)));
+  assert(workbook.sheets.length === 3, 'XLSX re-opened with added sheet');
+  assert(workbook.sheets.some((s) => s.name === '汇总表'), 'XLSX renamed sheet persists');
   const sheet = workbook.sheets.find((s) => String(s.sheetId) === xlsxCell.sheet);
   assert(sheet, 'XLSX sheet re-opened');
   const ref = MiniXlsx.rcToRef(Number(xlsxCell.r), Number(xlsxCell.c));
   const cell = sheet.cells.get(ref);
   assert(cell && String(cell.v) === 'Embed Edited', 'XLSX edited cell persists after save');
-  console.log('✓ vanilla embed XLSX：预览 / 编辑 / 保存回写 / 重开通过');
+  console.log('✓ vanilla embed XLSX：预览 / 单元格与工作表操作 / 保存回写 / 重开通过');
 
   /* ---------------- PPTX: preview -> edit title -> save hook -> re-open ---------------- */
   await page.click('[data-sample="pptx_real.pptx"]');
@@ -156,12 +172,19 @@ try {
     node.textContent = 'Quarterly Review Embed';
     node.dispatchEvent(new Event('input', { bubbles: true }));
   });
+  await page.click('[data-pptx-action="duplicate-slide"]');
+  await page.waitForFunction(
+    () => document.querySelectorAll('.ooxml-embed .pptx-slide').length === 4,
+    null,
+    { timeout: 10000 }
+  );
   const pptxOut = await savePatched(page, 'pptx_real_patched.pptx');
   const pptxModel = await MiniPptx.readPptx(new Uint8Array(fs.readFileSync(pptxOut)));
+  assert(pptxModel.slides.length === 4, 'PPTX re-open includes duplicated slide');
   const pptxTitle = pptxModel.slides[0].shapes[0].paragraphs[0];
   assert(pptxTitle.text === 'Quarterly Review Embed', 'PPTX re-open contains edited title');
   assert(pptxTitle.runs[0].style.bold === true && pptxTitle.runs[0].style.color === '#1F4E79', 'PPTX title style preserved');
-  console.log('✓ vanilla embed PPTX：预览 / 编辑 / 保存回写 / 重开通过');
+  console.log('✓ vanilla embed PPTX：预览 / 编辑与幻灯片操作 / 保存回写 / 重开通过');
 
   const eventText = await page.locator('#events').innerText();
   assert(eventText.includes('event open: word_real.docx'), 'host onOpen event fired');

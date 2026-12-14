@@ -1,6 +1,6 @@
 {
   "name": "@ooxml/pro",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "可嵌入任意自托管前端的 OOXML（docx / xlsx / pptx）本地读取、基础编辑与保真回写服务；提供 Univer 插件/预设形态，可替代部分 Univer Pro 文件交换能力",
   "type": "module",
   "main": "./src/index.js",
@@ -13,8 +13,26 @@
     "./xlsx": "./src/xlsx.js",
     "./pptx": "./src/pptx.js"
   },
-  "files": ["src"],
-  "sideEffects": ["./src/engines/*.js", "./src/service.js"],
-  "keywords": ["ooxml", "docx", "xlsx", "pptx", "univer", "univer-pro", "self-hosted", "embed", "exchange", "fidelity"],
+  "files": [
+    "src"
+  ],
+  "sideEffects": [
+    "./src/engines/*.js",
+    "./src/service.js"
+  ],
+  "keywords": [
+    "ooxml",
+    "docx",
+    "xlsx",
+    "pptx",
+    "univer",
+    "univer-pro-alternative",
+    "office-editor",
+    "embeddable",
+    "self-hosted",
+    "browser-editor",
+    "fidelity-writeback",
+    "deerflow"
+  ],
   "license": "MIT"
 }

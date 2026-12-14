@@ -12,4 +12,4 @@ export { docx } from './docx.js';
 export { xlsx, ref } from './xlsx.js';
 export { pptx } from './pptx.js';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';
