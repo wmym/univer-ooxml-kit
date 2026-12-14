@@ -11,21 +11,9 @@
 [![Stars](https://img.shields.io/github/stars/wmym/univer-ooxml-kit?style=social)](https://github.com/wmym/univer-ooxml-kit)
 [![Issues](https://img.shields.io/github/issues/wmym/univer-ooxml-kit)](https://github.com/wmym/univer-ooxml-kit/issues)
 
-> 徽章说明：`version` 读取仓库根 `package.json`（当前 `1.4.0`）；`tests` 为仓库测试脚本状态的静态徽章（非 CI 状态），实际验证命令见[测试与验证](#测试与验证)。
-
 **定位**：面向任意自托管前端的、可嵌入的 OOXML（`.docx` / `.xlsx` / `.pptx`）**基础编辑与保真回写层**。它用零运行时依赖的纯前端引擎在浏览器本地完成文件读取、基础文本/单元格/表格/幻灯片编辑，并只重写被修改的 OOXML 部件，把其余字节原样保留。**不依赖云端转换服务、不依赖商业 license、不绑定特定框架，也不绑定 DeerFlow**（DeerFlow 只是 `examples/deerflow` 中的一个示例集成）。
 
 它可以**补足 Univer 开源版 / 替代部分 Univer Pro 文件交换能力**：在自托管场景下，用 Univer 开源版做预览/基础编辑，用本包完成 DOCX/XLSX/PPTX 的本地打开、基础编辑和原文件保真回写，从而无需接入 Univer Pro 的转换后端或购买商业授权；但它**不是 Univer Pro 的完整替代品**（边界见[格式支持与能力边界](#格式支持与能力边界)）。
-
----
-
-## 标签 / Tags / 关键词
-
-**中文**：OOXML、DOCX 编辑、XLSX 编辑、PPTX 编辑、Univer、Univer Pro 替代、自托管、可嵌入、浏览器编辑器、保真回写、Office 文件交换、DeerFlow、零依赖、字节级保留、工作表编辑、幻灯片编辑、表格编辑
-
-**English / GitHub topics**：`ooxml` · `docx` · `xlsx` · `pptx` · `univer` · `univer-pro-alternative` · `office-editor` · `embeddable` · `self-hosted` · `deerflow` · `browser-editor` · `fidelity-writeback`
-
-> 以上关键词同时写入 `package.json` / `ooxml-pro/package.json` 的 `keywords`，并同步到 GitHub 仓库 topics，便于检索。
 
 ---
 
@@ -596,7 +584,7 @@ npm run test:integration  # DeerFlow 示例端到端（需 DEERFLOW_DIR，或使
 - **examples/deerflow**（`examples/deerflow/test-browser.mjs`）：挂载 DeerFlow 官方 `office-preview` 扩展验证 DOCX/XLSX/PPTX 预览；Univer Docs 编辑 DOCX 并回写；MiniPptx 编辑 PPTX 标题与表格单元格并回写；嵌入网格编辑 XLSX 并回写；重开校验与 LibreOffice PDF 校验。
 - **GIF 录制脚本**（`scripts/record-demo-gifs.mjs`）：Playwright 截图帧 + ffmpeg 调色板生成 960px / 10fps 演示 GIF，并在录制过程中断言回写文件重开校验结果。
 
-> 本仓库当前未配置 GitHub Actions CI；README 顶部的 tests 徽章是仓库脚本状态的静态说明，请以本地/流水线实际运行 `npm test` / `npm run test:browser` / `npm run test:integration` 的结果为准。
+> 本仓库当前未配置 GitHub Actions CI，请以本地/流水线实际运行 `npm test` / `npm run test:browser` / `npm run test:integration` 的结果为准。
 
 ---
 
